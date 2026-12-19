@@ -4,8 +4,8 @@
 存储层：Cloudflare D1（**数据更新即时生效，无需重新部署网站**）  
 在线文档：`<BASE_URL>/docs/`
 
-- 临时预览地址：`https://downtime-9ba-in.blotch-decrees-3p.workers.dev`
-- 目标正式域名：`https://downtime.9ba.in`（完成数据导入并切换 DNS 后生效）
+- 正式域名：`https://downtime.9ba.in`
+- Workers 备用/预览地址：`https://downtime-9ba-in.blotch-decrees-3p.workers.dev`
 
 ---
 
@@ -35,7 +35,7 @@
 返回数据库连接状态、当前独立事故数、数据版本号（`revision`）与最近更新时间。
 
 ```bash
-curl -sS "https://downtime-9ba-in.blotch-decrees-3p.workers.dev/api/health"
+curl -sS "https://downtime.9ba.in/api/health"
 ```
 
 ### 2.2 统计与筛选项：`GET /api/meta`
@@ -43,7 +43,7 @@ curl -sS "https://downtime-9ba-in.blotch-decrees-3p.workers.dev/api/health"
 返回全局统计卡片数值（`stats`）、可用筛选选项及计数（`filters`），以及推荐类别列表（`recommended_categories`）。
 
 ```bash
-curl -sS "https://downtime-9ba-in.blotch-decrees-3p.workers.dev/api/meta"
+curl -sS "https://downtime.9ba.in/api/meta"
 ```
 
 ### 2.3 列表查询：`GET /api/incidents`
@@ -63,13 +63,13 @@ curl -sS "https://downtime-9ba-in.blotch-decrees-3p.workers.dev/api/meta"
 | `offset` | `integer` (>= 0，默认 `0`) | 偏移量 |
 
 ```bash
-curl -sS "https://downtime-9ba-in.blotch-decrees-3p.workers.dev/api/incidents?year=2025&provider=OpenAI&limit=50"
+curl -sS "https://downtime.9ba.in/api/incidents?year=2025&provider=OpenAI&limit=50"
 ```
 
 ### 2.4 单条查询：`GET /api/incidents/:id`
 
 ```bash
-curl -sS "https://downtime-9ba-in.blotch-decrees-3p.workers.dev/api/incidents/base-006"
+curl -sS "https://downtime.9ba.in/api/incidents/base-006"
 ```
 
 不存在时返回 `404` / `NOT_FOUND`。
@@ -91,7 +91,7 @@ curl -sS "https://downtime-9ba-in.blotch-decrees-3p.workers.dev/api/incidents/ba
   - 已存在且内容完全相同 → `unchanged`（不写库、不增加 `revision`）
 
 ```bash
-export BASE_URL="https://downtime-9ba-in.blotch-decrees-3p.workers.dev"
+export BASE_URL="https://downtime.9ba.in"
 export INGEST_API_KEY="<YOUR_INGEST_API_KEY>"
 
 curl -sS -X POST "$BASE_URL/api/incidents" \
@@ -229,7 +229,7 @@ curl -sS -X POST "$BASE_URL/api/incidents" \
 ### Node.js（`fetch`，18+）
 
 ```javascript
-const BASE = "https://downtime-9ba-in.blotch-decrees-3p.workers.dev";
+const BASE = "https://downtime.9ba.in";
 const API_KEY = process.env.INGEST_API_KEY;
 if (!API_KEY) throw new Error("Missing INGEST_API_KEY");
 
@@ -280,7 +280,7 @@ console.log("cleanup:", r4.status, await r4.json());
 ```python
 import os, json, urllib.request
 
-BASE = "https://downtime-9ba-in.blotch-decrees-3p.workers.dev"
+BASE = "https://downtime.9ba.in"
 API_KEY = os.environ["INGEST_API_KEY"]
 
 def req(method, path, payload=None):
