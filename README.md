@@ -14,7 +14,9 @@
 ## 目录结构
 
 ```text
-migrations/0001_init.sql   # D1 数据库表结构与索引
+migrations/
+  0001_init.sql            # 初始 D1 表结构与索引
+  0002_schema_hardening.sql # 精度列与 incident_providers 索引表及触发器
 src/
   index.ts                 # Worker 路由与 API 入口
   auth.ts                  # HTTPS / Bearer Token 常量时间鉴权
@@ -27,7 +29,8 @@ public/
   styles.css               # 响应式样式与明暗主题
   docs/index.html          # 在线接口文档页
   docs.js                  # 动态域名替换与复制交互
-test/                      # 单元与集成测试（node:sqlite 模拟 D1）
+test/                      # 单元与前端测试（node:sqlite）
+  integration/             # 本地 Miniflare/workerd 真实 D1 与静态资源集成测试
 docs/
   API.md                   # Markdown 版 API 文档
   DOMAIN-CUTOVER.md        # downtime.9ba.in 域名切换步骤
@@ -35,10 +38,13 @@ docs/
 
 ## 本地开发与测试
 
+需要 Node.js 22.5+（单元测试使用内置 `node:sqlite`）。
+
 ```bash
 npm install
 npm run typecheck
 npm test
+npm run test:miniflare
 
 # 初始化本地 D1 并启动本地预览
 npm run db:migrate:local

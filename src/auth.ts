@@ -23,15 +23,26 @@ function isLocalhostHostname(hostname: string): boolean {
   );
 }
 
-async function sha256Bytes(value: string): Promise<Uint8Array> {
+async function sha256Bytes(value: string): Promise<Uint8Array<ArrayBuffer>> {
   const encoded = new TextEncoder().encode(value);
   const digest = await crypto.subtle.digest("SHA-256", encoded);
   return new Uint8Array(digest);
 }
 
-function constantTimeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
+type WorkersSubtleCrypto = SubtleCrypto & {
+  timingSafeEqual?: (a: BufferSource, b: BufferSource) => boolean;
+};
+
+function constantTimeEqualBytes(
+  a: Uint8Array<ArrayBuffer>,
+  b: Uint8Array<ArrayBuffer>
+): boolean {
   if (a.length !== b.length) {
     return false;
+  }
+  const subtle = crypto.subtle as WorkersSubtleCrypto;
+  if (typeof subtle.timingSafeEqual === "function") {
+    return subtle.timingSafeEqual(a, b);
   }
   let diff = 0;
   for (let i = 0; i < a.length; i += 1) {

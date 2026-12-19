@@ -109,4 +109,36 @@ describe("verifyWriteAuth", () => {
     const res = await verifyWriteAuth(req, makeEnv(TEST_KEY));
     expect(res.ok).toBe(true);
   });
+
+  it("uses crypto.subtle.timingSafeEqual when runtime provides it", async () => {
+    const subtle = crypto.subtle as SubtleCrypto & {
+      timingSafeEqual?: (a: BufferSource, b: BufferSource) => boolean;
+    };
+    const original = subtle.timingSafeEqual;
+    let called = 0;
+    subtle.timingSafeEqual = (a, b) => {
+      called += 1;
+      const ua = new Uint8Array(a as ArrayBufferLike);
+      const ub = new Uint8Array(b as ArrayBufferLike);
+      if (ua.length !== ub.length) return false;
+      let diff = 0;
+      for (let i = 0; i < ua.length; i += 1) diff |= ua[i] ^ ub[i];
+      return diff === 0;
+    };
+    try {
+      const req = new Request("https://downtime.9ba.in/api/incidents", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${TEST_KEY}` }
+      });
+      const res = await verifyWriteAuth(req, makeEnv(TEST_KEY));
+      expect(res.ok).toBe(true);
+      expect(called).toBe(1);
+    } finally {
+      if (original === undefined) {
+        delete subtle.timingSafeEqual;
+      } else {
+        subtle.timingSafeEqual = original;
+      }
+    }
+  });
 });

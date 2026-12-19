@@ -2,8 +2,9 @@ import {
   DownstreamImpact,
   DurationBasis,
   FacetCount,
+  IncidentCursor,
   IncidentRecord,
-  IncidentRow,
+  IncidentSelectRow,
   IncidentSource,
   ListIncidentsQuery,
   NormalizedIncidentInput,
@@ -12,9 +13,27 @@ import {
   RootCauseStatus,
   StartedAtPrecision,
   TimelineMeta,
+  TimestampPrecision,
   UpsertItemResult,
   UpsertResponse
 } from "./types";
+import { isValidIncidentId } from "./validation";
+
+const INCIDENT_SELECT_COLUMNS = `
+  id, service, provider, category, year,
+  started_at, started_at_precision, started_at_label,
+  ended_at, ended_at_precision,
+  recovery_status, duration_basis,
+  actual_duration_minutes, actual_duration_text,
+  announcement_span_minutes, announcement_span_text, duration_note,
+  affected_regions_json, affected_features_json, impact_summary,
+  root_cause, root_cause_status, upstream_note,
+  downstream_impacts_json, downstream_providers_json, sources_json,
+  verified_at, verified_at_precision,
+  created_at, updated_at
+`;
+
+const CURSOR_ISO_UTC_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
 
 function parseJsonArray<T>(raw: string): T[] {
   try {
@@ -25,7 +44,11 @@ function parseJsonArray<T>(raw: string): T[] {
   }
 }
 
-export function rowToIncident(row: IncidentRow): IncidentRecord {
+function normalizePrecision(raw: string | null | undefined): TimestampPrecision | null {
+  return raw === "day" || raw === "minute" ? raw : null;
+}
+
+export function rowToIncident(row: IncidentSelectRow): IncidentRecord {
   const downstreamImpacts = parseJsonArray<DownstreamImpact>(
     row.downstream_impacts_json
   );
@@ -46,6 +69,7 @@ export function rowToIncident(row: IncidentRow): IncidentRecord {
     started_at_precision: row.started_at_precision as StartedAtPrecision,
     started_at_label: row.started_at_label,
     ended_at: row.ended_at,
+    ended_at_precision: normalizePrecision(row.ended_at_precision),
     recovery_status: row.recovery_status as RecoveryStatus,
     duration_basis: row.duration_basis as DurationBasis,
     actual_duration_minutes: row.actual_duration_minutes,
@@ -64,9 +88,50 @@ export function rowToIncident(row: IncidentRow): IncidentRecord {
     downstream_providers: downstreamProviders,
     sources,
     verified_at: row.verified_at,
+    verified_at_precision: normalizePrecision(row.verified_at_precision),
     created_at: row.created_at,
     updated_at: row.updated_at
   };
+}
+
+export function encodeCursor(startedAt: string, id: string): string {
+  const bytes = new TextEncoder().encode(JSON.stringify({ s: startedAt, i: id }));
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+export function decodeCursor(raw: string): IncidentCursor | null {
+  if (!raw || raw.length > 512) return null;
+  if (!/^[A-Za-z0-9_-]+$/.test(raw)) return null;
+  try {
+    const padded = raw.replace(/-/g, "+").replace(/_/g, "/");
+    const padLen = (4 - (padded.length % 4)) % 4;
+    const binary = atob(padded + "=".repeat(padLen));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    const parsed = JSON.parse(text) as unknown;
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      Array.isArray(parsed)
+    ) {
+      return null;
+    }
+    const obj = parsed as Record<string, unknown>;
+    if (typeof obj.s !== "string" || typeof obj.i !== "string") return null;
+    if (!CURSOR_ISO_UTC_PATTERN.test(obj.s) || !isValidIncidentId(obj.i)) {
+      return null;
+    }
+    return { started_at: obj.s, id: obj.i };
+  } catch {
+    return null;
+  }
 }
 
 function escapeLikeToken(token: string): string {
@@ -90,23 +155,13 @@ interface StatsRow {
   unknown_duration_count: number | null;
 }
 
-export async function getHealthSnapshot(db: D1Database): Promise<{
-  incident_count: number;
+function parseMetaRows(rows: MetaRow[] | undefined): {
   revision: number;
   last_updated_at: string | null;
-}> {
-  const [countResult, metaResult] = await Promise.all([
-    db.prepare("SELECT COUNT(*) AS count FROM incidents").first<{ count: number }>(),
-    db
-      .prepare(
-        "SELECT key, value FROM timeline_meta WHERE key IN ('revision', 'last_updated_at')"
-      )
-      .all<MetaRow>()
-  ]);
-
+} {
   let revision = 0;
   let lastUpdatedAt: string | null = null;
-  for (const row of metaResult.results ?? []) {
+  for (const row of rows ?? []) {
     if (row.key === "revision") {
       const parsed = Number(row.value);
       revision = Number.isFinite(parsed) ? parsed : 0;
@@ -114,86 +169,63 @@ export async function getHealthSnapshot(db: D1Database): Promise<{
       lastUpdatedAt = row.value || null;
     }
   }
-
-  return {
-    incident_count: Number(countResult?.count ?? 0),
-    revision,
-    last_updated_at: lastUpdatedAt
-  };
+  return { revision, last_updated_at: lastUpdatedAt };
 }
 
-export async function getTimelineMeta(db: D1Database): Promise<TimelineMeta> {
-  const [metaRows, statsRow, yearRows, providerRows, categoryRows, statusRows, basisRows] =
-    await Promise.all([
-      db
-        .prepare(
-          "SELECT key, value FROM timeline_meta WHERE key IN ('revision', 'last_updated_at')"
-        )
-        .all<MetaRow>(),
-      db
-        .prepare(
-          `SELECT
-            COUNT(*) AS total_incidents,
-            SUM(CASE WHEN recovery_status = 'ongoing' THEN 1 ELSE 0 END) AS ongoing_count,
-            SUM(CASE WHEN recovery_status = 'partial' THEN 1 ELSE 0 END) AS partial_count,
-            SUM(CASE WHEN recovery_status = 'resolved' THEN 1 ELSE 0 END) AS resolved_count,
-            SUM(CASE WHEN recovery_status = 'unknown' THEN 1 ELSE 0 END) AS unknown_status_count,
-            SUM(CASE WHEN downstream_impacts_json != '[]' THEN 1 ELSE 0 END) AS merged_upstream_count,
-            SUM(CASE WHEN duration_basis IN ('actual', 'both') THEN 1 ELSE 0 END) AS actual_duration_count,
-            SUM(CASE WHEN duration_basis = 'announcement_span' THEN 1 ELSE 0 END) AS announcement_span_only_count,
-            SUM(CASE WHEN duration_basis = 'unknown' THEN 1 ELSE 0 END) AS unknown_duration_count
-          FROM incidents`
-        )
-        .first<StatsRow>(),
-      db
-        .prepare(
-          "SELECT year AS value, COUNT(*) AS count FROM incidents GROUP BY year ORDER BY year DESC"
-        )
-        .all<FacetCount<number>>(),
-      db
-        .prepare(
-          `SELECT provider AS value, COUNT(*) AS count FROM (
-            SELECT id, provider FROM incidents
-            UNION
-            SELECT i.id, j.value AS provider
-            FROM incidents i, json_each(i.downstream_providers_json) j
-            WHERE j.value != ''
-          )
-          GROUP BY provider
-          ORDER BY count DESC, provider ASC`
-        )
-        .all<FacetCount<string>>(),
-      db
-        .prepare(
-          "SELECT category AS value, COUNT(*) AS count FROM incidents GROUP BY category ORDER BY count DESC, category ASC"
-        )
-        .all<FacetCount<string>>(),
-      db
-        .prepare(
-          "SELECT recovery_status AS value, COUNT(*) AS count FROM incidents GROUP BY recovery_status ORDER BY count DESC, recovery_status ASC"
-        )
-        .all<FacetCount<RecoveryStatus>>(),
-      db
-        .prepare(
-          "SELECT duration_basis AS value, COUNT(*) AS count FROM incidents GROUP BY duration_basis ORDER BY count DESC, duration_basis ASC"
-        )
-        .all<FacetCount<DurationBasis>>()
-    ]);
+function prepareMetaStatements(db: D1Database): D1PreparedStatement[] {
+  return [
+    db.prepare(
+      "SELECT key, value FROM timeline_meta WHERE key IN ('revision', 'last_updated_at')"
+    ),
+    db.prepare(
+      `SELECT
+        COUNT(*) AS total_incidents,
+        SUM(CASE WHEN recovery_status = 'ongoing' THEN 1 ELSE 0 END) AS ongoing_count,
+        SUM(CASE WHEN recovery_status = 'partial' THEN 1 ELSE 0 END) AS partial_count,
+        SUM(CASE WHEN recovery_status = 'resolved' THEN 1 ELSE 0 END) AS resolved_count,
+        SUM(CASE WHEN recovery_status = 'unknown' THEN 1 ELSE 0 END) AS unknown_status_count,
+        SUM(CASE WHEN downstream_impacts_json != '[]' THEN 1 ELSE 0 END) AS merged_upstream_count,
+        SUM(CASE WHEN duration_basis IN ('actual', 'both') THEN 1 ELSE 0 END) AS actual_duration_count,
+        SUM(CASE WHEN duration_basis = 'announcement_span' THEN 1 ELSE 0 END) AS announcement_span_only_count,
+        SUM(CASE WHEN duration_basis = 'unknown' THEN 1 ELSE 0 END) AS unknown_duration_count
+      FROM incidents`
+    ),
+    db.prepare(
+      "SELECT year AS value, COUNT(*) AS count FROM incidents GROUP BY year ORDER BY year DESC"
+    ),
+    db.prepare(
+      `SELECT provider AS value, COUNT(*) AS count
+       FROM incident_providers
+       GROUP BY provider
+       ORDER BY count DESC, provider ASC`
+    ),
+    db.prepare(
+      "SELECT category AS value, COUNT(*) AS count FROM incidents GROUP BY category ORDER BY count DESC, category ASC"
+    ),
+    db.prepare(
+      "SELECT recovery_status AS value, COUNT(*) AS count FROM incidents GROUP BY recovery_status ORDER BY count DESC, recovery_status ASC"
+    ),
+    // Mutually exclusive distribution across duration_basis enum values.
+    db.prepare(
+      "SELECT duration_basis AS value, COUNT(*) AS count FROM incidents GROUP BY duration_basis ORDER BY count DESC, duration_basis ASC"
+    )
+  ];
+}
 
-  let revision = 0;
-  let lastUpdatedAt: string | null = null;
-  for (const row of metaRows.results ?? []) {
-    if (row.key === "revision") {
-      const parsed = Number(row.value);
-      revision = Number.isFinite(parsed) ? parsed : 0;
-    } else if (row.key === "last_updated_at") {
-      lastUpdatedAt = row.value || null;
-    }
-  }
+function buildTimelineMeta(results: D1Result<unknown>[]): TimelineMeta {
+  const metaRows = results[0]?.results as MetaRow[] | undefined;
+  const statsRow = (results[1]?.results?.[0] as StatsRow | undefined) ?? undefined;
+  const yearRows = results[2]?.results as FacetCount<number>[] | undefined;
+  const providerRows = results[3]?.results as FacetCount<string>[] | undefined;
+  const categoryRows = results[4]?.results as FacetCount<string>[] | undefined;
+  const statusRows = results[5]?.results as FacetCount<RecoveryStatus>[] | undefined;
+  const basisRows = results[6]?.results as FacetCount<DurationBasis>[] | undefined;
+
+  const { revision, last_updated_at } = parseMetaRows(metaRows);
 
   return {
     revision,
-    last_updated_at: lastUpdatedAt,
+    last_updated_at,
     stats: {
       total_incidents: Number(statsRow?.total_incidents ?? 0),
       ongoing_count: Number(statsRow?.ongoing_count ?? 0),
@@ -208,29 +240,57 @@ export async function getTimelineMeta(db: D1Database): Promise<TimelineMeta> {
       unknown_duration_count: Number(statsRow?.unknown_duration_count ?? 0)
     },
     filters: {
-      years: (yearRows.results ?? []).map((r) => ({
+      years: (yearRows ?? []).map((r) => ({
         value: Number(r.value),
         count: Number(r.count)
       })),
-      providers: (providerRows.results ?? []).map((r) => ({
+      providers: (providerRows ?? []).map((r) => ({
         value: r.value,
         count: Number(r.count)
       })),
-      categories: (categoryRows.results ?? []).map((r) => ({
+      categories: (categoryRows ?? []).map((r) => ({
         value: r.value,
         count: Number(r.count)
       })),
-      statuses: (statusRows.results ?? []).map((r) => ({
+      statuses: (statusRows ?? []).map((r) => ({
         value: r.value,
         count: Number(r.count)
       })),
-      duration_bases: (basisRows.results ?? []).map((r) => ({
+      duration_bases: (basisRows ?? []).map((r) => ({
         value: r.value,
         count: Number(r.count)
       }))
     },
     recommended_categories: RECOMMENDED_CATEGORIES
   };
+}
+
+export async function getHealthSnapshot(db: D1Database): Promise<{
+  incident_count: number;
+  revision: number;
+  last_updated_at: string | null;
+}> {
+  const results = await db.batch([
+    db.prepare("SELECT COUNT(*) AS count FROM incidents"),
+    db.prepare(
+      "SELECT key, value FROM timeline_meta WHERE key IN ('revision', 'last_updated_at')"
+    )
+  ]);
+
+  const countRow = results[0]?.results?.[0] as { count: number } | undefined;
+  const metaRows = results[1]?.results as MetaRow[] | undefined;
+  const { revision, last_updated_at } = parseMetaRows(metaRows);
+
+  return {
+    incident_count: Number(countRow?.count ?? 0),
+    revision,
+    last_updated_at
+  };
+}
+
+export async function getTimelineMeta(db: D1Database): Promise<TimelineMeta> {
+  const results = await db.batch(prepareMetaStatements(db));
+  return buildTimelineMeta(results);
 }
 
 export async function listIncidents(
@@ -240,8 +300,11 @@ export async function listIncidents(
   total: number;
   limit: number;
   offset: number;
+  next_cursor: string | null;
+  revision: number;
+  last_updated_at: string | null;
   incidents: IncidentRecord[];
-  meta: TimelineMeta;
+  meta?: TimelineMeta;
 }> {
   const whereClauses: string[] = [];
   const params: (string | number)[] = [];
@@ -278,9 +341,9 @@ export async function listIncidents(
 
   if (query.provider) {
     whereClauses.push(
-      "(provider = ? OR EXISTS (SELECT 1 FROM json_each(downstream_providers_json) WHERE value = ?))"
+      "id IN (SELECT incident_id FROM incident_providers WHERE provider = ?)"
     );
-    params.push(query.provider, query.provider);
+    params.push(query.provider);
   }
 
   if (query.q) {
@@ -296,30 +359,95 @@ export async function listIncidents(
     }
   }
 
-  const whereSql =
+  const baseWhereSql =
     whereClauses.length > 0 ? `WHERE ${whereClauses.join(" AND ")}` : "";
 
   const countStmt = db
-    .prepare(`SELECT COUNT(*) AS total FROM incidents ${whereSql}`)
+    .prepare(`SELECT COUNT(*) AS total FROM incidents ${baseWhereSql}`)
     .bind(...params);
 
-  const listStmt = db
-    .prepare(
-      `SELECT * FROM incidents ${whereSql} ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?`
-    )
-    .bind(...params, query.limit, query.offset);
+  const pageClauses = [...whereClauses];
+  const pageParams = [...params];
+  if (query.cursor) {
+    pageClauses.push("(started_at, id) < (?, ?)");
+    pageParams.push(query.cursor.started_at, query.cursor.id);
+  }
+  const pageWhereSql =
+    pageClauses.length > 0 ? `WHERE ${pageClauses.join(" AND ")}` : "";
 
-  const [countRow, listRows, meta] = await Promise.all([
-    countStmt.first<{ total: number }>(),
-    listStmt.all<IncidentRow>(),
-    getTimelineMeta(db)
+  const fetchLimit = query.limit + 1;
+  const listStmt = query.cursor
+    ? db
+        .prepare(
+          `SELECT ${INCIDENT_SELECT_COLUMNS}
+           FROM incidents ${pageWhereSql}
+           ORDER BY started_at DESC, id DESC
+           LIMIT ?`
+        )
+        .bind(...pageParams, fetchLimit)
+    : db
+        .prepare(
+          `SELECT ${INCIDENT_SELECT_COLUMNS}
+           FROM incidents ${pageWhereSql}
+           ORDER BY started_at DESC, id DESC
+           LIMIT ? OFFSET ?`
+        )
+        .bind(...pageParams, fetchLimit, query.offset);
+
+  const includeMeta = query.include_meta !== false;
+
+  if (!includeMeta) {
+    const results = await db.batch([
+      countStmt,
+      listStmt,
+      db.prepare(
+        "SELECT key, value FROM timeline_meta WHERE key IN ('revision', 'last_updated_at')"
+      )
+    ]);
+    const countRow = results[0]?.results?.[0] as { total: number } | undefined;
+    const rawRows = (results[1]?.results as IncidentSelectRow[] | undefined) ?? [];
+    const metaRows = results[2]?.results as MetaRow[] | undefined;
+    const { revision, last_updated_at } = parseMetaRows(metaRows);
+
+    const hasMore = rawRows.length > query.limit;
+    const pageRows = hasMore ? rawRows.slice(0, query.limit) : rawRows;
+    const lastRow = pageRows.length > 0 ? pageRows[pageRows.length - 1] : null;
+
+    return {
+      total: Number(countRow?.total ?? 0),
+      limit: query.limit,
+      offset: query.cursor ? 0 : query.offset,
+      next_cursor:
+        hasMore && lastRow ? encodeCursor(lastRow.started_at, lastRow.id) : null,
+      revision,
+      last_updated_at,
+      incidents: pageRows.map(rowToIncident)
+    };
+  }
+
+  const results = await db.batch([
+    countStmt,
+    listStmt,
+    ...prepareMetaStatements(db)
   ]);
+
+  const countRow = results[0]?.results?.[0] as { total: number } | undefined;
+  const rawRows = (results[1]?.results as IncidentSelectRow[] | undefined) ?? [];
+  const meta = buildTimelineMeta(results.slice(2));
+
+  const hasMore = rawRows.length > query.limit;
+  const pageRows = hasMore ? rawRows.slice(0, query.limit) : rawRows;
+  const lastRow = pageRows.length > 0 ? pageRows[pageRows.length - 1] : null;
 
   return {
     total: Number(countRow?.total ?? 0),
     limit: query.limit,
-    offset: query.offset,
-    incidents: (listRows.results ?? []).map(rowToIncident),
+    offset: query.cursor ? 0 : query.offset,
+    next_cursor:
+      hasMore && lastRow ? encodeCursor(lastRow.started_at, lastRow.id) : null,
+    revision: meta.revision,
+    last_updated_at: meta.last_updated_at,
+    incidents: pageRows.map(rowToIncident),
     meta
   };
 }
@@ -329,93 +457,125 @@ export async function getIncidentById(
   id: string
 ): Promise<IncidentRecord | null> {
   const row = await db
-    .prepare("SELECT * FROM incidents WHERE id = ?")
+    .prepare(`SELECT ${INCIDENT_SELECT_COLUMNS} FROM incidents WHERE id = ?`)
     .bind(id)
-    .first<IncidentRow>();
+    .first<IncidentSelectRow>();
   return row ? rowToIncident(row) : null;
+}
+
+export async function getIncidentWithMeta(
+  db: D1Database,
+  id: string
+): Promise<{
+  incident: IncidentRecord | null;
+  revision: number;
+  last_updated_at: string | null;
+}> {
+  const results = await db.batch([
+    db
+      .prepare(`SELECT ${INCIDENT_SELECT_COLUMNS} FROM incidents WHERE id = ?`)
+      .bind(id),
+    db.prepare(
+      "SELECT key, value FROM timeline_meta WHERE key IN ('revision', 'last_updated_at')"
+    )
+  ]);
+  const row = results[0]?.results?.[0] as IncidentSelectRow | undefined;
+  const metaRows = results[1]?.results as MetaRow[] | undefined;
+  const { revision, last_updated_at } = parseMetaRows(metaRows);
+  return {
+    incident: row ? rowToIncident(row) : null,
+    revision,
+    last_updated_at
+  };
 }
 
 interface ExistingHashRow {
   id: string;
   content_hash: string;
-  created_at: string;
   updated_at: string;
 }
 
 export async function upsertIncidents(
   db: D1Database,
-  items: NormalizedIncidentInput[]
-): Promise<UpsertResponse> {
+  items: NormalizedIncidentInput[],
+  options?: { returnSingleId?: string }
+): Promise<UpsertResponse & { incident?: IncidentRecord | null }> {
   const now = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
-  const ids = items.map((item) => item.id);
-  const existingMap = new Map<string, ExistingHashRow>();
+  const idsJson = JSON.stringify(items.map((item) => item.id));
+  const incomingPairsJson = JSON.stringify(
+    items.map((item) => [item.id, item.content_hash])
+  );
 
-  // D1/SQLite max bound params is well above 200; chunk by 100 for safety.
-  for (let i = 0; i < ids.length; i += 100) {
-    const chunk = ids.slice(i, i + 100);
-    const placeholders = chunk.map(() => "?").join(", ");
-    const existingRows = await db
+  const hasChangesCondition = `(
+    SELECT COUNT(*)
+    FROM json_each(?) AS incoming
+    JOIN incidents i
+      ON i.id = json_extract(incoming.value, '$[0]')
+     AND i.content_hash = json_extract(incoming.value, '$[1]')
+  ) < ?`;
+
+  // Execute pre-write snapshot, conditional metadata bump, conditional upserts,
+  // and post-write readback in ONE atomic D1 batch so concurrent writes are strictly serializable.
+  const statements: D1PreparedStatement[] = [
+    db
       .prepare(
-        `SELECT id, content_hash, created_at, updated_at FROM incidents WHERE id IN (${placeholders})`
+        `SELECT id, content_hash, updated_at
+         FROM incidents
+         WHERE id IN (SELECT value FROM json_each(?))`
       )
-      .bind(...chunk)
-      .all<ExistingHashRow>();
-    for (const row of existingRows.results ?? []) {
-      existingMap.set(row.id, row);
-    }
-  }
-
-  let inserted = 0;
-  let updated = 0;
-  let unchanged = 0;
-  const results: UpsertItemResult[] = [];
-  const statements: D1PreparedStatement[] = [];
+      .bind(idsJson),
+    db
+      .prepare(
+        `INSERT INTO timeline_meta (key, value, updated_at)
+         SELECT 'revision', '1', ?
+         WHERE ${hasChangesCondition}
+         ON CONFLICT(key) DO UPDATE SET
+           value = CAST(CAST(value AS INTEGER) + 1 AS TEXT),
+           updated_at = excluded.updated_at`
+      )
+      .bind(now, incomingPairsJson, items.length),
+    db
+      .prepare(
+        `INSERT INTO timeline_meta (key, value, updated_at)
+         SELECT 'last_updated_at', ?, ?
+         WHERE ${hasChangesCondition}
+         ON CONFLICT(key) DO UPDATE SET
+           value = excluded.value,
+           updated_at = excluded.updated_at`
+      )
+      .bind(now, now, incomingPairsJson, items.length)
+  ];
 
   for (const item of items) {
-    const existing = existingMap.get(item.id);
-    if (existing && existing.content_hash === item.content_hash) {
-      unchanged += 1;
-      results.push({
-        id: item.id,
-        action: "unchanged",
-        updated_at: existing.updated_at
-      });
-      continue;
-    }
-
-    const action: "inserted" | "updated" = existing ? "updated" : "inserted";
-    if (action === "inserted") inserted += 1;
-    else updated += 1;
-
-    results.push({
-      id: item.id,
-      action,
-      updated_at: now
-    });
-
     statements.push(
       db
         .prepare(
           `INSERT INTO incidents (
             id, service, provider, category, year,
-            started_at, started_at_precision, started_at_label, ended_at,
+            started_at, started_at_precision, started_at_label,
+            ended_at, ended_at_precision,
             recovery_status, duration_basis,
             actual_duration_minutes, actual_duration_text,
             announcement_span_minutes, announcement_span_text, duration_note,
             affected_regions_json, affected_features_json, impact_summary,
             root_cause, root_cause_status, upstream_note,
             downstream_impacts_json, downstream_providers_json, sources_json,
-            search_text, content_hash, verified_at, created_at, updated_at
+            search_text, content_hash,
+            verified_at, verified_at_precision,
+            created_at, updated_at
           ) VALUES (
             ?, ?, ?, ?, ?,
-            ?, ?, ?, ?,
+            ?, ?, ?,
             ?, ?,
             ?, ?,
+            ?, ?,
             ?, ?, ?,
             ?, ?, ?,
             ?, ?, ?,
             ?, ?, ?,
-            ?, ?, ?, ?, ?
+            ?, ?,
+            ?, ?,
+            ?, ?
           )
           ON CONFLICT(id) DO UPDATE SET
             service = excluded.service,
@@ -426,6 +586,7 @@ export async function upsertIncidents(
             started_at_precision = excluded.started_at_precision,
             started_at_label = excluded.started_at_label,
             ended_at = excluded.ended_at,
+            ended_at_precision = excluded.ended_at_precision,
             recovery_status = excluded.recovery_status,
             duration_basis = excluded.duration_basis,
             actual_duration_minutes = excluded.actual_duration_minutes,
@@ -445,7 +606,9 @@ export async function upsertIncidents(
             search_text = excluded.search_text,
             content_hash = excluded.content_hash,
             verified_at = excluded.verified_at,
-            updated_at = excluded.updated_at`
+            verified_at_precision = excluded.verified_at_precision,
+            updated_at = excluded.updated_at
+          WHERE incidents.content_hash != excluded.content_hash`
         )
         .bind(
           item.id,
@@ -457,6 +620,7 @@ export async function upsertIncidents(
           item.started_at_precision,
           item.started_at_label,
           item.ended_at,
+          item.ended_at_precision,
           item.recovery_status,
           item.duration_basis,
           item.actual_duration_minutes,
@@ -476,43 +640,67 @@ export async function upsertIncidents(
           item.search_text,
           item.content_hash,
           item.verified_at,
-          existing?.created_at ?? now,
+          item.verified_at_precision,
+          now,
           now
         )
     );
   }
 
-  if (statements.length > 0) {
+  const metaIndex = statements.length;
+  statements.push(
+    db.prepare(
+      "SELECT key, value FROM timeline_meta WHERE key IN ('revision', 'last_updated_at')"
+    )
+  );
+
+  let singleIndex = -1;
+  if (options?.returnSingleId) {
+    singleIndex = statements.length;
     statements.push(
       db
-        .prepare(
-          `INSERT INTO timeline_meta (key, value, updated_at)
-           VALUES ('revision', '1', ?)
-           ON CONFLICT(key) DO UPDATE SET
-             value = CAST(CAST(value AS INTEGER) + 1 AS TEXT),
-             updated_at = excluded.updated_at`
-        )
-        .bind(now)
+        .prepare(`SELECT ${INCIDENT_SELECT_COLUMNS} FROM incidents WHERE id = ?`)
+        .bind(options.returnSingleId)
     );
-    statements.push(
-      db
-        .prepare(
-          `INSERT INTO timeline_meta (key, value, updated_at)
-           VALUES ('last_updated_at', ?, ?)
-           ON CONFLICT(key) DO UPDATE SET
-             value = excluded.value,
-             updated_at = excluded.updated_at`
-        )
-        .bind(now, now)
-    );
-    await db.batch(statements);
   }
 
-  const snapshot = await getHealthSnapshot(db);
+  const batchResults = await db.batch(statements);
 
-  return {
-    revision: snapshot.revision,
-    last_updated_at: snapshot.last_updated_at,
+  const existingRows = (batchResults[0]?.results as ExistingHashRow[] | undefined) ?? [];
+  const existingMap = new Map<string, ExistingHashRow>();
+  for (const row of existingRows) {
+    existingMap.set(row.id, row);
+  }
+
+  let inserted = 0;
+  let updated = 0;
+  let unchanged = 0;
+  const results: UpsertItemResult[] = [];
+
+  for (const item of items) {
+    const existing = existingMap.get(item.id);
+    if (!existing) {
+      inserted += 1;
+      results.push({ id: item.id, action: "inserted", updated_at: now });
+    } else if (existing.content_hash === item.content_hash) {
+      unchanged += 1;
+      results.push({
+        id: item.id,
+        action: "unchanged",
+        updated_at: existing.updated_at
+      });
+    } else {
+      updated += 1;
+      results.push({ id: item.id, action: "updated", updated_at: now });
+    }
+  }
+
+  const metaRows = batchResults[metaIndex]?.results as MetaRow[] | undefined;
+  const { revision, last_updated_at } = parseMetaRows(metaRows);
+
+  const response: UpsertResponse & { incident?: IncidentRecord | null } = {
+    revision,
+    last_updated_at,
     summary: {
       received: items.length,
       inserted,
@@ -521,53 +709,56 @@ export async function upsertIncidents(
     },
     results
   };
+
+  if (singleIndex >= 0) {
+    const savedRow = batchResults[singleIndex]?.results?.[0] as
+      | IncidentSelectRow
+      | undefined;
+    response.incident = savedRow ? rowToIncident(savedRow) : null;
+  }
+
+  return response;
 }
 
 export async function deleteIncidentById(
   db: D1Database,
   id: string
 ): Promise<{ deleted: boolean; revision: number; last_updated_at: string | null }> {
-  const existing = await db
-    .prepare("SELECT id FROM incidents WHERE id = ?")
-    .bind(id)
-    .first<{ id: string }>();
-
-  if (!existing) {
-    const snapshot = await getHealthSnapshot(db);
-    return {
-      deleted: false,
-      revision: snapshot.revision,
-      last_updated_at: snapshot.last_updated_at
-    };
-  }
-
   const now = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
-  await db.batch([
-    db.prepare("DELETE FROM incidents WHERE id = ?").bind(id),
+  const batchResults = await db.batch([
     db
       .prepare(
         `INSERT INTO timeline_meta (key, value, updated_at)
-         VALUES ('revision', '1', ?)
+         SELECT 'revision', '1', ?
+         WHERE EXISTS (SELECT 1 FROM incidents WHERE id = ?)
          ON CONFLICT(key) DO UPDATE SET
            value = CAST(CAST(value AS INTEGER) + 1 AS TEXT),
            updated_at = excluded.updated_at`
       )
-      .bind(now),
+      .bind(now, id),
     db
       .prepare(
         `INSERT INTO timeline_meta (key, value, updated_at)
-         VALUES ('last_updated_at', ?, ?)
+         SELECT 'last_updated_at', ?, ?
+         WHERE EXISTS (SELECT 1 FROM incidents WHERE id = ?)
          ON CONFLICT(key) DO UPDATE SET
            value = excluded.value,
            updated_at = excluded.updated_at`
       )
-      .bind(now, now)
+      .bind(now, now, id),
+    db.prepare("DELETE FROM incidents WHERE id = ? RETURNING id").bind(id),
+    db.prepare(
+      "SELECT key, value FROM timeline_meta WHERE key IN ('revision', 'last_updated_at')"
+    )
   ]);
 
-  const snapshot = await getHealthSnapshot(db);
+  const deletedRows = (batchResults[2]?.results as { id: string }[] | undefined) ?? [];
+  const metaRows = batchResults[3]?.results as MetaRow[] | undefined;
+  const { revision, last_updated_at } = parseMetaRows(metaRows);
+
   return {
-    deleted: true,
-    revision: snapshot.revision,
-    last_updated_at: snapshot.last_updated_at
+    deleted: deletedRows.length > 0,
+    revision,
+    last_updated_at
   };
 }

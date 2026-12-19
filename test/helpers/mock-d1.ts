@@ -1,8 +1,35 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { extname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 type SQLParam = string | number | bigint | Uint8Array | null;
+
+function validateD1BindParam(value: unknown, idx: number): SQLParam {
+  if (value === null) return null;
+  if (typeof value === "boolean") return value ? 1 : 0;
+  if (
+    typeof value === "string" ||
+    typeof value === "number" ||
+    typeof value === "bigint" ||
+    value instanceof Uint8Array
+  ) {
+    return value;
+  }
+  throw new TypeError(
+    `D1 bind parameter at index ${idx} has unsupported type '${typeof value}'. Expected string, number, bigint, boolean, Uint8Array, or null.`
+  );
+}
+
+function isRowReturningQuery(query: string): boolean {
+  const trimmed = query.trim().replace(/^(?:--.*\n\s*)+/, "").toUpperCase();
+  return (
+    trimmed.startsWith("SELECT") ||
+    trimmed.startsWith("WITH") ||
+    trimmed.startsWith("PRAGMA") ||
+    trimmed.startsWith("EXPLAIN") ||
+    /\bRETURNING\b/.test(trimmed)
+  );
+}
 
 class MockPreparedStatement {
   private readonly db: DatabaseSync;
@@ -16,19 +43,7 @@ class MockPreparedStatement {
   }
 
   bind(...values: unknown[]): D1PreparedStatement {
-    const normalized = values.map((v) => {
-      if (v === undefined || v === null) return null;
-      if (typeof v === "boolean") return v ? 1 : 0;
-      if (
-        typeof v === "string" ||
-        typeof v === "number" ||
-        typeof v === "bigint" ||
-        v instanceof Uint8Array
-      ) {
-        return v;
-      }
-      return String(v);
-    });
+    const normalized = values.map((v, i) => validateD1BindParam(v, i));
     return new MockPreparedStatement(
       this.db,
       this.query,
@@ -87,15 +102,73 @@ class MockPreparedStatement {
     const rows = stmt.all(...this.params) as Record<string, unknown>[];
     return rows.map((row) => Object.values(row) as T);
   }
+
+  executeForBatch<T = Record<string, unknown>>(): D1Result<T> {
+    const stmt = this.db.prepare(this.query);
+    if (isRowReturningQuery(this.query)) {
+      const upper = this.query.trim().toUpperCase();
+      const isMutationReturning =
+        /\bRETURNING\b/.test(upper) &&
+        (upper.startsWith("DELETE") ||
+          upper.startsWith("INSERT") ||
+          upper.startsWith("UPDATE"));
+      const rows = stmt.all(...this.params) as T[];
+      return {
+        success: true,
+        results: rows,
+        meta: {
+          duration: 0,
+          size_after: 0,
+          rows_read: isMutationReturning ? 0 : rows.length,
+          rows_written: isMutationReturning ? rows.length : 0,
+          last_row_id: 0,
+          changed_db: isMutationReturning && rows.length > 0,
+          changes: isMutationReturning ? rows.length : 0
+        }
+      };
+    }
+    const info = stmt.run(...this.params);
+    const changes = Number(info.changes ?? 0);
+    return {
+      success: true,
+      results: [],
+      meta: {
+        duration: 0,
+        size_after: 0,
+        rows_read: 0,
+        rows_written: changes,
+        last_row_id: Number(info.lastInsertRowid ?? 0),
+        changed_db: changes > 0,
+        changes
+      }
+    };
+  }
 }
 
-export function createMockD1(): { db: D1Database; close: () => void } {
+export function createMockD1(options?: { migrations?: string[] }): {
+  db: D1Database;
+  sqlite: DatabaseSync;
+  applyMigration: (filename: string) => void;
+  close: () => void;
+} {
   const sqlite = new DatabaseSync(":memory:");
-  const migrationSql = readFileSync(
-    resolve(process.cwd(), "migrations/0001_init.sql"),
-    "utf8"
-  );
-  sqlite.exec(migrationSql);
+  sqlite.exec("PRAGMA foreign_keys = ON;");
+
+  const migrationsDir = resolve(process.cwd(), "migrations");
+  const migrationFiles =
+    options?.migrations ??
+    readdirSync(migrationsDir)
+      .filter((f) => f.endsWith(".sql"))
+      .sort();
+
+  const applyMigration = (filename: string) => {
+    const sql = readFileSync(join(migrationsDir, filename), "utf8");
+    sqlite.exec(sql);
+  };
+
+  for (const file of migrationFiles) {
+    applyMigration(file);
+  }
 
   const mock = {
     prepare(query: string): D1PreparedStatement {
@@ -106,8 +179,11 @@ export function createMockD1(): { db: D1Database; close: () => void } {
       try {
         const results: D1Result<T>[] = [];
         for (const stmt of statements) {
-          const res = await stmt.run<T>();
-          results.push(res);
+          if (stmt instanceof MockPreparedStatement) {
+            results.push(stmt.executeForBatch<T>());
+          } else {
+            results.push(await stmt.run<T>());
+          }
         }
         sqlite.exec("COMMIT");
         return results;
@@ -127,17 +203,50 @@ export function createMockD1(): { db: D1Database; close: () => void } {
 
   return {
     db: mock as unknown as D1Database,
+    sqlite,
+    applyMigration,
     close: () => sqlite.close()
   };
 }
 
+const MIME_MAP: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png"
+};
+
 export function createMockAssets(): Fetcher {
+  const publicDir = resolve(process.cwd(), "public");
   return {
     async fetch(input: RequestInfo | URL): Promise<Response> {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      return new Response(`<html><body>Asset: ${url}</body></html>`, {
+      const rawUrl =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      const pathname = new URL(rawUrl).pathname;
+      if (pathname === "/_headers" || pathname.includes("..")) {
+        return new Response("Not Found", { status: 404 });
+      }
+      const normalized = pathname.endsWith("/")
+        ? `${pathname}index.html`
+        : pathname;
+      const candidate = resolve(publicDir, normalized.replace(/^\/+/, ""));
+      if (!candidate.startsWith(publicDir + "/")) {
+        return new Response("Not Found", { status: 404 });
+      }
+      if (!existsSync(candidate) || statSync(candidate).isDirectory()) {
+        return new Response("Not Found", { status: 404 });
+      }
+      const contentType =
+        MIME_MAP[extname(candidate)] ?? "application/octet-stream";
+      return new Response(readFileSync(candidate), {
         status: 200,
-        headers: { "Content-Type": "text/html; charset=utf-8" }
+        headers: { "Content-Type": contentType }
       });
     }
   } as unknown as Fetcher;

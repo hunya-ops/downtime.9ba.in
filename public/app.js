@@ -30,6 +30,24 @@
     unknown: "待公布 / 未知"
   };
 
+  function safeStorageGet(key) {
+    try {
+      return window.localStorage ? window.localStorage.getItem(key) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function safeStorageSet(key, value) {
+    try {
+      if (window.localStorage) {
+        window.localStorage.setItem(key, value);
+      }
+    } catch {
+      // Ignore storage errors (private mode / disabled storage / quota exceeded).
+    }
+  }
+
   const state = {
     q: "",
     year: "",
@@ -38,14 +56,18 @@
     status: "",
     duration_basis: "",
     merged_only: false,
-    offset: 0,
+    nextCursor: null,
+    loadedRevision: null,
+    staleRevision: null,
     total: 0,
     incidents: [],
     meta: null,
-    tz: localStorage.getItem("dt_tz") === "local" ? "local" : "utc",
-    theme: localStorage.getItem("dt_theme") || "",
+    tz: safeStorageGet("dt_tz") === "local" ? "local" : "utc",
+    theme: safeStorageGet("dt_theme") || "",
     loading: false,
-    requestSeq: 0
+    hasError: false,
+    requestSeq: 0,
+    abortController: null
   };
 
   const els = {
@@ -69,6 +91,9 @@
     categoryPills: document.getElementById("categoryPills"),
     resultSummary: document.getElementById("resultSummary"),
     timelineRoot: document.getElementById("timelineRoot"),
+    updateBanner: document.getElementById("updateBanner"),
+    updateBannerText: document.getElementById("updateBannerText"),
+    updateRefreshBtn: document.getElementById("updateRefreshBtn"),
     loadMoreWrap: document.getElementById("loadMoreWrap"),
     loadMoreBtn: document.getElementById("loadMoreBtn"),
     toast: document.getElementById("toast")
@@ -138,11 +163,12 @@
   function formatTimestamp(isoUtc, precision) {
     const d = new Date(isoUtc);
     if (Number.isNaN(d.getTime())) return isoUtc;
-    const useUtc = state.tz === "utc";
+    const isDateOnly = precision === "day";
+    const useUtc = isDateOnly || state.tz === "utc";
     const y = useUtc ? d.getUTCFullYear() : d.getFullYear();
     const m = pad2((useUtc ? d.getUTCMonth() : d.getMonth()) + 1);
     const day = pad2(useUtc ? d.getUTCDate() : d.getDate());
-    if (precision === "day") {
+    if (isDateOnly) {
       return `${y}-${m}-${day}`;
     }
     const hh = pad2(useUtc ? d.getUTCHours() : d.getHours());
@@ -161,10 +187,10 @@
     return `UTC${sign}${hh}:${mm}`;
   }
 
-  function getMonthKey(isoUtc) {
+  function getMonthKey(isoUtc, precision) {
     const d = new Date(isoUtc);
     if (Number.isNaN(d.getTime())) return "未知月份";
-    const useUtc = state.tz === "utc";
+    const useUtc = precision === "day" || state.tz === "utc";
     const y = useUtc ? d.getUTCFullYear() : d.getFullYear();
     const m = pad2((useUtc ? d.getUTCMonth() : d.getMonth()) + 1);
     return `${y} 年 ${m} 月`;
@@ -340,20 +366,39 @@
     const wrap = el("div", "timeline");
     for (let i = 0; i < 3; i += 1) {
       const sk = el("div", "skeleton-card");
-      const l1 = el("div", "skeleton-line");
-      l1.style.width = "38%";
-      const l2 = el("div", "skeleton-line");
-      l2.style.width = "68%";
-      l2.style.height = "20px";
-      const l3 = el("div", "skeleton-line");
-      l3.style.width = "92%";
+      const l1 = el("div", "skeleton-line skeleton-line-short");
+      const l2 = el("div", "skeleton-line skeleton-line-title");
+      const l3 = el("div", "skeleton-line skeleton-line-long");
       sk.append(l1, l2, l3);
       wrap.appendChild(sk);
     }
     els.timelineRoot.appendChild(wrap);
   }
 
+  function hideUpdateBanner() {
+    if (els.updateBanner) {
+      els.updateBanner.hidden = true;
+    }
+  }
+
+  function showUpdateBanner(newRevision) {
+    if (!els.updateBanner) return;
+    if (els.updateBannerText) {
+      els.updateBannerText.textContent =
+        `检测到新数据版本（rev #${newRevision}），已暂停续页以避免混用不同版本；点击刷新获取最新列表与统计。`;
+    }
+    els.updateBanner.hidden = false;
+  }
+
+  function cancelPendingSearch() {
+    if (searchDebounce) {
+      clearTimeout(searchDebounce);
+      searchDebounce = null;
+    }
+  }
+
   function renderErrorState(message) {
+    state.hasError = true;
     els.timelineRoot.replaceChildren();
     const panel = el("div", "state-panel");
     panel.appendChild(el("h2", "", "数据加载失败"));
@@ -583,7 +628,11 @@
       endRow.appendChild(el("div", "detail-label", "恢复/结案时间"));
       const endContent = el("div", "detail-content");
       endContent.appendChild(
-        el("span", "card-time-secondary", formatTimestamp(item.ended_at, "minute"))
+        el(
+          "span",
+          "card-time-secondary",
+          formatTimestamp(item.ended_at, item.ended_at_precision || "minute")
+        )
       );
       endRow.appendChild(endContent);
       details.appendChild(endRow);
@@ -685,7 +734,7 @@
         el(
           "span",
           "verified-stamp",
-          `核实于 ${formatTimestamp(item.verified_at, "day")}`
+          `核实于 ${formatTimestamp(item.verified_at, item.verified_at_precision || "day")}`
         )
       );
     }
@@ -711,7 +760,7 @@
 
     const groups = new Map();
     for (const item of state.incidents) {
-      const key = getMonthKey(item.started_at);
+      const key = getMonthKey(item.started_at, item.started_at_precision);
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(item);
     }
@@ -733,20 +782,56 @@
     }
 
     els.timelineRoot.replaceChildren(timeline);
-    els.loadMoreWrap.hidden = state.incidents.length >= state.total;
+    els.loadMoreWrap.hidden =
+      state.staleRevision !== null || !state.nextCursor;
   }
 
-  async function refresh(resetPage) {
-    if (resetPage) {
-      state.offset = 0;
-      writeStateToUrl();
+  function appendUniqueIncidents(existing, incoming) {
+    const seen = new Set(existing.map((item) => item.id));
+    const merged = [...existing];
+    for (const item of incoming) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        merged.push(item);
+      }
     }
+    return merged;
+  }
+
+  function setLoadMoreBusy(busy) {
+    if (!els.loadMoreBtn) return;
+    els.loadMoreBtn.disabled = busy;
+    els.loadMoreBtn.textContent = busy ? "加载中…" : "加载更多记录";
+  }
+
+  async function refresh(resetPage, options) {
+    const forceMeta = Boolean(options && options.forceMeta);
+    if (resetPage) {
+      state.nextCursor = null;
+      state.staleRevision = null;
+      hideUpdateBanner();
+      writeStateToUrl();
+    } else if (!state.nextCursor || state.staleRevision !== null) {
+      return;
+    }
+
+    if (state.abortController) {
+      state.abortController.abort();
+    }
+    const controller =
+      typeof AbortController === "function" ? new AbortController() : null;
+    state.abortController = controller;
+
     const seq = ++state.requestSeq;
     state.loading = true;
     if (resetPage && state.incidents.length === 0) {
       renderLoadingSkeleton();
     }
+    if (!resetPage) {
+      setLoadMoreBusy(true);
+    }
 
+    const requestMeta = forceMeta || state.meta === null;
     const params = new URLSearchParams();
     if (state.q) params.set("q", state.q);
     if (state.year) params.set("year", state.year);
@@ -756,40 +841,123 @@
     if (state.duration_basis) params.set("duration_basis", state.duration_basis);
     if (state.merged_only) params.set("merged_only", "1");
     params.set("limit", String(PAGE_SIZE));
-    params.set("offset", String(state.offset));
+    if (!resetPage && state.nextCursor) {
+      params.set("cursor", state.nextCursor);
+    }
+    if (!requestMeta) {
+      params.set("include_meta", "0");
+    }
 
     try {
-      const res = await fetch(`/api/incidents?${params.toString()}`, {
+      const fetchOpts = {
         headers: { Accept: "application/json" }
-      });
+      };
+      if (controller) {
+        fetchOpts.signal = controller.signal;
+      }
+      const res = await fetch(`/api/incidents?${params.toString()}`, fetchOpts);
       if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
+        let errDetail = `HTTP ${res.status}`;
+        try {
+          const errBody = await res.json();
+          if (errBody && errBody.error && errBody.error.message) {
+            errDetail = `${errDetail} · ${errBody.error.message}`;
+          }
+        } catch {
+          // Keep HTTP status fallback when response is not JSON.
+        }
+        throw new Error(errDetail);
       }
       const data = await res.json();
       if (seq !== state.requestSeq) return;
-      state.meta = data.meta;
-      state.total = data.total ?? 0;
-      if (resetPage) {
-        state.incidents = data.incidents || [];
-      } else {
-        state.incidents = [...state.incidents, ...(data.incidents || [])];
+
+      const responseRevision =
+        typeof data.revision === "number"
+          ? data.revision
+          : data.meta && typeof data.meta.revision === "number"
+            ? data.meta.revision
+            : null;
+
+      if (!resetPage) {
+        // Never mix pages across revisions; discard stale page and prompt refresh.
+        if (
+          state.loadedRevision !== null &&
+          responseRevision !== null &&
+          responseRevision !== state.loadedRevision
+        ) {
+          state.staleRevision = responseRevision;
+          els.loadMoreWrap.hidden = true;
+          showUpdateBanner(responseRevision);
+          showToast("检测到数据已更新，请刷新查看最新内容");
+          return;
+        }
+        state.total = data.total ?? state.total;
+        state.nextCursor = data.next_cursor ?? null;
+        state.incidents = appendUniqueIncidents(
+          state.incidents,
+          data.incidents || []
+        );
+        if (data.meta) {
+          state.meta = data.meta;
+          renderMeta();
+        }
+        renderTimeline();
+        return;
       }
+
+      // On filter switch with include_meta=0, if revision drifted, re-fetch with full meta
+      // so list and global statistics remain on the same revision.
+      if (
+        !requestMeta &&
+        state.loadedRevision !== null &&
+        responseRevision !== null &&
+        responseRevision !== state.loadedRevision
+      ) {
+        state.loading = false;
+        return refresh(true, { forceMeta: true });
+      }
+
+      if (data.meta) {
+        state.meta = data.meta;
+      }
+      state.loadedRevision = responseRevision;
+      state.staleRevision = null;
+      state.hasError = false;
+      state.total = data.total ?? 0;
+      state.nextCursor = data.next_cursor ?? null;
+      state.incidents = data.incidents || [];
+      hideUpdateBanner();
       renderMeta();
       renderTimeline();
     } catch (err) {
+      if (err && err.name === "AbortError") return;
       if (seq !== state.requestSeq) return;
-      renderErrorState(
-        `读取 /api/incidents 失败：${err instanceof Error ? err.message : "网络错误"}`
-      );
-      els.resultSummary.textContent = "加载失败";
+      if (!resetPage && state.incidents.length > 0) {
+        showToast(
+          `加载更多失败：${err instanceof Error ? err.message : "网络错误"}`
+        );
+      } else {
+        state.incidents = [];
+        state.total = 0;
+        state.nextCursor = null;
+        state.staleRevision = null;
+        hideUpdateBanner();
+        renderErrorState(
+          `读取 /api/incidents 失败：${err instanceof Error ? err.message : "网络错误"}`
+        );
+        els.resultSummary.textContent = "加载失败";
+      }
     } finally {
       if (seq === state.requestSeq) {
         state.loading = false;
+        state.abortController = null;
+        setLoadMoreBusy(false);
       }
     }
   }
 
   function resetAllFilters() {
+    cancelPendingSearch();
     state.q = "";
     state.year = "";
     state.provider = "";
@@ -812,23 +980,26 @@
       const current = document.documentElement.getAttribute("data-theme");
       const next = current === "dark" ? "light" : "dark";
       state.theme = next;
-      localStorage.setItem("dt_theme", next);
+      safeStorageSet("dt_theme", next);
       applyTheme(next);
     });
 
     els.tzToggle.addEventListener("click", () => {
       state.tz = state.tz === "utc" ? "local" : "utc";
-      localStorage.setItem("dt_tz", state.tz);
+      safeStorageSet("dt_tz", state.tz);
       applyTzLabel();
       renderMeta();
-      renderTimeline();
+      if (!state.hasError) {
+        renderTimeline();
+      }
     });
 
     els.searchInput.addEventListener("input", () => {
       const val = els.searchInput.value.trim();
       els.searchClear.classList.toggle("visible", els.searchInput.value.length > 0);
-      if (searchDebounce) clearTimeout(searchDebounce);
+      cancelPendingSearch();
       searchDebounce = setTimeout(() => {
+        searchDebounce = null;
         if (val !== state.q) {
           state.q = val;
           refresh(true);
@@ -837,6 +1008,7 @@
     });
 
     els.searchClear.addEventListener("click", () => {
+      cancelPendingSearch();
       els.searchInput.value = "";
       els.searchClear.classList.remove("visible");
       state.q = "";
@@ -867,10 +1039,15 @@
     els.resetFilters.addEventListener("click", resetAllFilters);
 
     els.loadMoreBtn.addEventListener("click", () => {
-      if (state.loading) return;
-      state.offset = state.incidents.length;
+      if (state.loading || !state.nextCursor || state.staleRevision !== null) return;
       refresh(false);
     });
+
+    if (els.updateRefreshBtn) {
+      els.updateRefreshBtn.addEventListener("click", () => {
+        refresh(true, { forceMeta: true });
+      });
+    }
 
     document.addEventListener("keydown", (event) => {
       if (

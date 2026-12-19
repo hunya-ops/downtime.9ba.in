@@ -1,8 +1,9 @@
 import { verifyWriteAuth } from "./auth";
 import {
+  decodeCursor,
   deleteIncidentById,
   getHealthSnapshot,
-  getIncidentById,
+  getIncidentWithMeta,
   getTimelineMeta,
   listIncidents,
   upsertIncidents
@@ -12,7 +13,10 @@ import {
   DURATION_BASES,
   DurationBasis,
   Env,
+  IncidentCursor,
   MAX_BODY_BYTES,
+  MAX_OFFSET,
+  MAX_QUERY_PARAM_LENGTH,
   RECOVERY_STATUSES,
   RecoveryStatus,
   ValidationIssue
@@ -36,6 +40,11 @@ const READ_CORS_HEADERS: Record<string, string> = {
   "Access-Control-Max-Age": "86400"
 };
 
+function isReadMethod(method: string): boolean {
+  const upper = method.toUpperCase();
+  return upper === "GET" || upper === "OPTIONS";
+}
+
 function jsonResponse(
   payload: unknown,
   status = 200,
@@ -56,7 +65,7 @@ function errorResponse(
   code: ApiErrorCode,
   message: string,
   details?: ValidationIssue[],
-  allow?: string
+  options?: { cors?: boolean; allow?: string }
 ): Response {
   const body: {
     ok: false;
@@ -73,7 +82,17 @@ function errorResponse(
       ...(details && details.length > 0 ? { details } : {})
     }
   };
-  return jsonResponse(body, status, { cors: status === 404 || status === 405, allow });
+  return jsonResponse(body, status, {
+    cors: options?.cors ?? (status === 404 || status === 405),
+    allow: options?.allow
+  });
+}
+
+function parseStrictNonNegativeInt(raw: string): number | null {
+  if (!/^\d+$/.test(raw)) return null;
+  const num = Number(raw);
+  if (!Number.isSafeInteger(num) || num < 0) return null;
+  return num;
 }
 
 async function readJsonBody(
@@ -82,8 +101,9 @@ async function readJsonBody(
   | { ok: true; data: unknown }
   | { ok: false; response: Response }
 > {
-  const contentType = request.headers.get("Content-Type") ?? "";
-  if (!contentType.toLowerCase().includes("application/json")) {
+  const rawContentType = request.headers.get("Content-Type") ?? "";
+  const mediaType = rawContentType.split(";", 1)[0].trim().toLowerCase();
+  if (mediaType !== "application/json") {
     return {
       ok: false,
       response: errorResponse(
@@ -147,7 +167,20 @@ async function readJsonBody(
     offset += chunk.byteLength;
   }
 
-  const text = new TextDecoder().decode(combined);
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(combined);
+  } catch {
+    return {
+      ok: false,
+      response: errorResponse(
+        400,
+        "INVALID_JSON",
+        "Request body contains invalid UTF-8 bytes."
+      )
+    };
+  }
+
   if (!text.trim()) {
     return {
       ok: false,
@@ -165,21 +198,55 @@ async function readJsonBody(
   }
 }
 
+function validateQueryStringLength(
+  value: string | undefined,
+  field: string
+): Response | null {
+  if (value && value.length > MAX_QUERY_PARAM_LENGTH) {
+    return errorResponse(
+      400,
+      "VALIDATION_ERROR",
+      `Query parameter '${field}' exceeds maximum length.`,
+      [
+        {
+          field,
+          message: `Must be at most ${MAX_QUERY_PARAM_LENGTH} characters.`
+        }
+      ],
+      { cors: true }
+    );
+  }
+  return null;
+}
+
 function parseListQuery(url: URL) {
   const q = url.searchParams.get("q")?.trim() || undefined;
   const provider = url.searchParams.get("provider")?.trim() || undefined;
   const category = url.searchParams.get("category")?.trim() || undefined;
 
+  const qLenErr = validateQueryStringLength(q, "q");
+  if (qLenErr) return { ok: false as const, response: qLenErr };
+
+  const providerLenErr = validateQueryStringLength(provider, "provider");
+  if (providerLenErr) return { ok: false as const, response: providerLenErr };
+
+  const categoryLenErr = validateQueryStringLength(category, "category");
+  if (categoryLenErr) return { ok: false as const, response: categoryLenErr };
+
   let year: number | undefined;
   const yearParam = url.searchParams.get("year")?.trim();
   if (yearParam) {
-    const parsedYear = Number(yearParam);
-    if (!Number.isInteger(parsedYear) || parsedYear < 2024 || parsedYear > 2100) {
+    const parsedYear = parseStrictNonNegativeInt(yearParam);
+    if (parsedYear === null || parsedYear < 2024 || parsedYear > 2100) {
       return {
         ok: false as const,
-        response: errorResponse(400, "VALIDATION_ERROR", "Invalid year query parameter.", [
-          { field: "year", message: "Must be an integer between 2024 and 2100." }
-        ])
+        response: errorResponse(
+          400,
+          "VALIDATION_ERROR",
+          "Invalid year query parameter.",
+          [{ field: "year", message: "Must be an integer between 2024 and 2100." }],
+          { cors: true }
+        )
       };
     }
     year = parsedYear;
@@ -191,12 +258,18 @@ function parseListQuery(url: URL) {
     if (!(RECOVERY_STATUSES as readonly string[]).includes(statusParam)) {
       return {
         ok: false as const,
-        response: errorResponse(400, "VALIDATION_ERROR", "Invalid status query parameter.", [
-          {
-            field: "status",
-            message: `Must be one of: ${RECOVERY_STATUSES.join(", ")}.`
-          }
-        ])
+        response: errorResponse(
+          400,
+          "VALIDATION_ERROR",
+          "Invalid status query parameter.",
+          [
+            {
+              field: "status",
+              message: `Must be one of: ${RECOVERY_STATUSES.join(", ")}.`
+            }
+          ],
+          { cors: true }
+        )
       };
     }
     status = statusParam as RecoveryStatus;
@@ -217,7 +290,8 @@ function parseListQuery(url: URL) {
               field: "duration_basis",
               message: `Must be one of: ${DURATION_BASES.join(", ")}.`
             }
-          ]
+          ],
+          { cors: true }
         )
       };
     }
@@ -230,13 +304,17 @@ function parseListQuery(url: URL) {
   let limit = 100;
   const limitParam = url.searchParams.get("limit")?.trim();
   if (limitParam) {
-    const parsedLimit = Number(limitParam);
-    if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 500) {
+    const parsedLimit = parseStrictNonNegativeInt(limitParam);
+    if (parsedLimit === null || parsedLimit < 1 || parsedLimit > 500) {
       return {
         ok: false as const,
-        response: errorResponse(400, "VALIDATION_ERROR", "Invalid limit query parameter.", [
-          { field: "limit", message: "Must be an integer between 1 and 500." }
-        ])
+        response: errorResponse(
+          400,
+          "VALIDATION_ERROR",
+          "Invalid limit query parameter.",
+          [{ field: "limit", message: "Must be an integer between 1 and 500." }],
+          { cors: true }
+        )
       };
     }
     limit = parsedLimit;
@@ -245,16 +323,77 @@ function parseListQuery(url: URL) {
   let offset = 0;
   const offsetParam = url.searchParams.get("offset")?.trim();
   if (offsetParam) {
-    const parsedOffset = Number(offsetParam);
-    if (!Number.isInteger(parsedOffset) || parsedOffset < 0) {
+    const parsedOffset = parseStrictNonNegativeInt(offsetParam);
+    if (parsedOffset === null || parsedOffset > MAX_OFFSET) {
       return {
         ok: false as const,
-        response: errorResponse(400, "VALIDATION_ERROR", "Invalid offset query parameter.", [
-          { field: "offset", message: "Must be a non-negative integer." }
-        ])
+        response: errorResponse(
+          400,
+          "VALIDATION_ERROR",
+          "Invalid offset query parameter.",
+          [
+            {
+              field: "offset",
+              message: `Must be a safe integer between 0 and ${MAX_OFFSET}.`
+            }
+          ],
+          { cors: true }
+        )
       };
     }
     offset = parsedOffset;
+  }
+
+  let cursor: IncidentCursor | undefined;
+  const cursorParam = url.searchParams.get("cursor")?.trim();
+  if (cursorParam) {
+    const decoded = decodeCursor(cursorParam);
+    if (!decoded) {
+      return {
+        ok: false as const,
+        response: errorResponse(
+          400,
+          "VALIDATION_ERROR",
+          "Invalid cursor query parameter.",
+          [{ field: "cursor", message: "Malformed or unsupported pagination cursor." }],
+          { cors: true }
+        )
+      };
+    }
+    if (offset > 0) {
+      return {
+        ok: false as const,
+        response: errorResponse(
+          400,
+          "VALIDATION_ERROR",
+          "Cannot combine cursor pagination with a non-zero offset.",
+          [{ field: "cursor", message: "Use either cursor or offset, not both." }],
+          { cors: true }
+        )
+      };
+    }
+    cursor = decoded;
+  }
+
+  let includeMeta = true;
+  const includeMetaParam = url.searchParams.get("include_meta")?.trim().toLowerCase();
+  if (includeMetaParam !== undefined && includeMetaParam !== "") {
+    if (includeMetaParam === "0" || includeMetaParam === "false") {
+      includeMeta = false;
+    } else if (includeMetaParam === "1" || includeMetaParam === "true") {
+      includeMeta = true;
+    } else {
+      return {
+        ok: false as const,
+        response: errorResponse(
+          400,
+          "VALIDATION_ERROR",
+          "Invalid include_meta query parameter.",
+          [{ field: "include_meta", message: "Must be one of: 0, 1, true, false." }],
+          { cors: true }
+        )
+      };
+    }
   }
 
   return {
@@ -268,7 +407,9 @@ function parseListQuery(url: URL) {
       duration_basis: durationBasis,
       merged_only: mergedOnly,
       limit,
-      offset
+      offset,
+      cursor,
+      include_meta: includeMeta
     }
   };
 }
@@ -305,7 +446,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         "METHOD_NOT_ALLOWED",
         `Method ${method} is not allowed on /api/health.`,
         undefined,
-        "GET, OPTIONS"
+        { allow: "GET, OPTIONS" }
       );
     }
     const snapshot = await getHealthSnapshot(env.DB);
@@ -332,7 +473,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         "METHOD_NOT_ALLOWED",
         `Method ${method} is not allowed on /api/meta.`,
         undefined,
-        "GET, OPTIONS"
+        { allow: "GET, OPTIONS" }
       );
     }
     const meta = await getTimelineMeta(env.DB);
@@ -393,7 +534,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
       "METHOD_NOT_ALLOWED",
       `Method ${method} is not allowed on /api/incidents.`,
       undefined,
-      "GET, POST, OPTIONS"
+      { allow: "GET, POST, OPTIONS" }
     );
   }
 
@@ -406,27 +547,38 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
 
     const id = decodeIncidentId(rawSegment);
     if (!id) {
-      return errorResponse(400, "VALIDATION_ERROR", "Invalid incident ID in path.", [
-        {
-          field: "id",
-          message: "ID must match ^[A-Za-z0-9][A-Za-z0-9._:-]{1,95}$."
-        }
-      ]);
+      return errorResponse(
+        400,
+        "VALIDATION_ERROR",
+        "Invalid incident ID in path.",
+        [
+          {
+            field: "id",
+            message: "ID must match ^[A-Za-z0-9][A-Za-z0-9._:-]{1,95}$."
+          }
+        ],
+        { cors: isReadMethod(method) }
+      );
     }
 
     if (method === "GET") {
-      const incident = await getIncidentById(env.DB, id);
-      if (!incident) {
-        return errorResponse(404, "NOT_FOUND", `Incident '${id}' not found.`);
+      const snapshot = await getIncidentWithMeta(env.DB, id);
+      if (!snapshot.incident) {
+        return errorResponse(
+          404,
+          "NOT_FOUND",
+          `Incident '${id}' not found.`,
+          undefined,
+          { cors: true }
+        );
       }
-      const snapshot = await getHealthSnapshot(env.DB);
       return jsonResponse(
         {
           ok: true,
           schema_version: "1.0",
           revision: snapshot.revision,
           last_updated_at: snapshot.last_updated_at,
-          incident
+          incident: snapshot.incident
         },
         200,
         { cors: true }
@@ -447,20 +599,35 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         body.data !== null &&
         !Array.isArray(body.data) &&
         "id" in body.data &&
-        typeof (body.data as Record<string, unknown>).id === "string" &&
-        (body.data as Record<string, unknown>).id !== id
+        (body.data as Record<string, unknown>).id !== undefined
       ) {
-        return errorResponse(
-          400,
-          "ID_MISMATCH",
-          "Body id does not match the path parameter id.",
-          [
-            {
-              field: "id",
-              message: `Expected '${id}' to match URL path parameter.`
-            }
-          ]
-        );
+        const bodyId = (body.data as Record<string, unknown>).id;
+        if (typeof bodyId !== "string") {
+          return errorResponse(
+            400,
+            "VALIDATION_ERROR",
+            "Body id must be a string matching the path parameter id.",
+            [
+              {
+                field: "id",
+                message: "Must be a string equal to the URL path parameter."
+              }
+            ]
+          );
+        }
+        if (bodyId !== id) {
+          return errorResponse(
+            400,
+            "ID_MISMATCH",
+            "Body id does not match the path parameter id.",
+            [
+              {
+                field: "id",
+                message: `Expected '${id}' to match URL path parameter.`
+              }
+            ]
+          );
+        }
       }
 
       const validated = await validateIncidentInput(body.data, 0, id);
@@ -473,9 +640,10 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         );
       }
 
-      const result = await upsertIncidents(env.DB, [validated.value]);
+      const result = await upsertIncidents(env.DB, [validated.value], {
+        returnSingleId: id
+      });
       const action = result.results[0]?.action ?? "unchanged";
-      const saved = await getIncidentById(env.DB, id);
 
       return jsonResponse(
         {
@@ -483,7 +651,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           revision: result.revision,
           last_updated_at: result.last_updated_at,
           action,
-          incident: saved
+          incident: result.incident ?? null
         },
         action === "inserted" ? 201 : 200
       );
@@ -517,7 +685,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
       "METHOD_NOT_ALLOWED",
       `Method ${method} is not allowed on /api/incidents/:id.`,
       undefined,
-      "GET, PUT, DELETE, OPTIONS"
+      { allow: "GET, PUT, DELETE, OPTIONS" }
     );
   }
 
@@ -536,7 +704,9 @@ export default {
         return errorResponse(
           500,
           "INTERNAL_ERROR",
-          "An internal server error occurred."
+          "An internal server error occurred.",
+          undefined,
+          { cors: isReadMethod(request.method) }
         );
       }
     }

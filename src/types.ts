@@ -10,6 +10,8 @@ export type DurationBasis = "actual" | "announcement_span" | "both" | "unknown";
 
 export type DownstreamDurationBasis = "actual" | "announcement_span" | "unknown";
 
+export type TimestampPrecision = "day" | "minute";
+
 export type StartedAtPrecision =
   | "minute"
   | "hour"
@@ -53,6 +55,7 @@ export interface IncidentRecord {
   started_at_precision: StartedAtPrecision;
   started_at_label: string | null;
   ended_at: string | null;
+  ended_at_precision: TimestampPrecision | null;
   recovery_status: RecoveryStatus;
   duration_basis: DurationBasis;
   actual_duration_minutes: number | null;
@@ -71,6 +74,7 @@ export interface IncidentRecord {
   downstream_providers: string[];
   sources: IncidentSource[];
   verified_at: string | null;
+  verified_at_precision: TimestampPrecision | null;
   created_at: string;
   updated_at: string;
 }
@@ -85,6 +89,7 @@ export interface NormalizedIncidentInput {
   started_at_precision: StartedAtPrecision;
   started_at_label: string | null;
   ended_at: string | null;
+  ended_at_precision: TimestampPrecision | null;
   recovery_status: RecoveryStatus;
   duration_basis: DurationBasis;
   actual_duration_minutes: number | null;
@@ -104,6 +109,7 @@ export interface NormalizedIncidentInput {
   search_text: string;
   content_hash: string;
   verified_at: string | null;
+  verified_at_precision: TimestampPrecision | null;
 }
 
 export interface IncidentRow {
@@ -116,6 +122,7 @@ export interface IncidentRow {
   started_at_precision: string;
   started_at_label: string | null;
   ended_at: string | null;
+  ended_at_precision: string | null;
   recovery_status: string;
   duration_basis: string;
   actual_duration_minutes: number | null;
@@ -135,8 +142,16 @@ export interface IncidentRow {
   search_text: string;
   content_hash: string;
   verified_at: string | null;
+  verified_at_precision: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export type IncidentSelectRow = Omit<IncidentRow, "search_text" | "content_hash">;
+
+export interface IncidentCursor {
+  started_at: string;
+  id: string;
 }
 
 export interface ValidationIssue {
@@ -204,6 +219,8 @@ export interface ListIncidentsQuery {
   merged_only?: boolean;
   limit: number;
   offset: number;
+  cursor?: IncidentCursor;
+  include_meta?: boolean;
 }
 
 export interface UpsertItemResult {
@@ -227,6 +244,13 @@ export interface UpsertResponse {
 export const MAX_BATCH_SIZE = 200;
 export const MAX_BODY_BYTES = 1024 * 1024;
 export const MIN_SECRET_LENGTH = 16;
+export const MAX_OFFSET = 100_000;
+export const MAX_QUERY_PARAM_LENGTH = 200;
+
+export const TIMESTAMP_PRECISIONS: readonly TimestampPrecision[] = [
+  "day",
+  "minute"
+];
 
 export const RECOVERY_STATUSES: readonly RecoveryStatus[] = [
   "resolved",

@@ -15,13 +15,15 @@ import {
   STARTED_AT_PRECISIONS,
   SourceType,
   StartedAtPrecision,
+  TIMESTAMP_PRECISIONS,
+  TimestampPrecision,
   ValidationIssue
 } from "./types";
 
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{1,95}$/;
 const DATE_ONLY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 const ISO_DATETIME_PATTERN =
-  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})$/;
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}:\d{2})$/;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -52,8 +54,7 @@ function isValidHttpUrl(raw: string): boolean {
   }
 }
 
-function validateCalendarDate(year: number, month: number, day: number): boolean {
-  if (year < 2024 || year > 2100) return false;
+function isValidCalendarDate(year: number, month: number, day: number): boolean {
   if (month < 1 || month > 12) return false;
   if (day < 1 || day > 31) return false;
   const probe = new Date(Date.UTC(year, month - 1, day));
@@ -67,7 +68,19 @@ function validateCalendarDate(year: number, month: number, day: number): boolean
 export interface ParsedTimestamp {
   isoUtc: string;
   year: number;
-  inferredPrecision: StartedAtPrecision;
+  inferredPrecision: TimestampPrecision;
+  epochSeconds: number;
+  nanos: number;
+}
+
+export function compareParsedTimestamps(a: ParsedTimestamp, b: ParsedTimestamp): number {
+  if (a.epochSeconds !== b.epochSeconds) {
+    return a.epochSeconds < b.epochSeconds ? -1 : 1;
+  }
+  if (a.nanos !== b.nanos) {
+    return a.nanos < b.nanos ? -1 : 1;
+  }
+  return 0;
 }
 
 export function parseIsoTimestamp(raw: string): ParsedTimestamp | null {
@@ -78,9 +91,17 @@ export function parseIsoTimestamp(raw: string): ParsedTimestamp | null {
     const year = Number(dateOnly[1]);
     const month = Number(dateOnly[2]);
     const day = Number(dateOnly[3]);
-    if (!validateCalendarDate(year, month, day)) return null;
+    if (!isValidCalendarDate(year, month, day)) return null;
+    if (year < 2024 || year > 2100) return null;
+    const epochSeconds = Math.floor(Date.UTC(year, month - 1, day, 0, 0, 0) / 1000);
     const isoUtc = `${dateOnly[1]}-${dateOnly[2]}-${dateOnly[3]}T00:00:00Z`;
-    return { isoUtc, year, inferredPrecision: "day" };
+    return {
+      isoUtc,
+      year,
+      inferredPrecision: "day",
+      epochSeconds,
+      nanos: 0
+    };
   }
 
   const dtMatch = ISO_DATETIME_PATTERN.exec(trimmed);
@@ -92,28 +113,38 @@ export function parseIsoTimestamp(raw: string): ParsedTimestamp | null {
   const hour = Number(dtMatch[4]);
   const minute = Number(dtMatch[5]);
   const second = dtMatch[6] ? Number(dtMatch[6]) : 0;
+  const fraction = dtMatch[7] ?? "";
 
-  if (!validateCalendarDate(year, month, day)) return null;
+  if (!isValidCalendarDate(year, month, day)) return null;
   if (hour > 23 || minute > 59 || second > 59) return null;
 
-  const tz = dtMatch[7];
+  const tz = dtMatch[8];
+  let offsetSeconds = 0;
   if (tz !== "Z") {
+    const sign = tz[0] === "+" ? 1 : -1;
     const tzHours = Number(tz.slice(1, 3));
     const tzMinutes = Number(tz.slice(4, 6));
     if (tzHours > 23 || tzMinutes > 59) return null;
+    offsetSeconds = sign * (tzHours * 3600 + tzMinutes * 60);
   }
 
-  const parsed = new Date(trimmed);
-  if (Number.isNaN(parsed.getTime())) return null;
+  const epochSeconds =
+    Math.floor(Date.UTC(year, month - 1, day, hour, minute, second) / 1000) -
+    offsetSeconds;
+  const nanos = fraction ? Number(fraction.padEnd(9, "0")) : 0;
+  const utcDate = new Date(epochSeconds * 1000);
+  if (Number.isNaN(utcDate.getTime())) return null;
 
-  const utcYear = parsed.getUTCFullYear();
+  const utcYear = utcDate.getUTCFullYear();
   if (utcYear < 2024 || utcYear > 2100) return null;
 
-  const isoUtc = parsed.toISOString().replace(/\.\d{3}Z$/, "Z");
+  const isoUtc = utcDate.toISOString().replace(/\.\d{3}Z$/, "Z");
   return {
     isoUtc,
     year: utcYear,
-    inferredPrecision: "minute"
+    inferredPrecision: "minute",
+    epochSeconds,
+    nanos
   };
 }
 
@@ -292,6 +323,7 @@ export async function computeContentHash(
     started_at_precision: item.started_at_precision,
     started_at_label: item.started_at_label,
     ended_at: item.ended_at,
+    ended_at_precision: item.ended_at_precision,
     recovery_status: item.recovery_status,
     duration_basis: item.duration_basis,
     actual_duration_minutes: item.actual_duration_minutes,
@@ -321,7 +353,8 @@ export async function computeContentHash(
       url: s.url,
       type: s.type
     })),
-    verified_at: item.verified_at
+    verified_at: item.verified_at,
+    verified_at_precision: item.verified_at_precision
   });
 
   const digest = await crypto.subtle.digest(
@@ -443,13 +476,19 @@ export async function validateIncidentInput(
     id || undefined
   );
 
+  let parsedEnd: ParsedTimestamp | null = null;
   let endedAtIso: string | null = null;
   if (raw.ended_at !== undefined && raw.ended_at !== null) {
     const endedAtRaw = asTrimmedString(raw.ended_at);
     if (!endedAtRaw) {
-      endedAtIso = null;
+      issues.push({
+        index,
+        id: id || undefined,
+        field: "ended_at",
+        message: "Must be a non-empty ISO 8601 date/datetime string or null."
+      });
     } else {
-      const parsedEnd = parseIsoTimestamp(endedAtRaw);
+      parsedEnd = parseIsoTimestamp(endedAtRaw);
       if (!parsedEnd) {
         issues.push({
           index,
@@ -459,7 +498,7 @@ export async function validateIncidentInput(
         });
       } else {
         endedAtIso = parsedEnd.isoUtc;
-        if (parsedStart && parsedEnd.isoUtc < parsedStart.isoUtc) {
+        if (parsedStart && compareParsedTimestamps(parsedEnd, parsedStart) < 0) {
           issues.push({
             index,
             id: id || undefined,
@@ -468,6 +507,27 @@ export async function validateIncidentInput(
           });
         }
       }
+    }
+  }
+
+  let endedAtPrecision: TimestampPrecision | null = parsedEnd?.inferredPrecision ?? null;
+  if (raw.ended_at_precision !== undefined && raw.ended_at_precision !== null) {
+    if (!isOneOf(TIMESTAMP_PRECISIONS, raw.ended_at_precision)) {
+      issues.push({
+        index,
+        id: id || undefined,
+        field: "ended_at_precision",
+        message: `Must be one of: ${TIMESTAMP_PRECISIONS.join(", ")}, or null.`
+      });
+    } else if (!endedAtIso) {
+      issues.push({
+        index,
+        id: id || undefined,
+        field: "ended_at_precision",
+        message: "ended_at_precision cannot be set when ended_at is null."
+      });
+    } else {
+      endedAtPrecision = raw.ended_at_precision;
     }
   }
 
@@ -538,26 +598,53 @@ export async function validateIncidentInput(
   const hasAnnouncement =
     announcementSpanMinutes !== null || announcementSpanText !== null;
 
-  if (durationBasis === "actual" && !hasActual) {
-    issues.push({
-      index,
-      id: id || undefined,
-      field: "actual_duration_minutes",
-      message: "When duration_basis is 'actual', provide actual_duration_minutes or actual_duration_text."
-    });
-  } else if (durationBasis === "announcement_span" && !hasAnnouncement) {
-    issues.push({
-      index,
-      id: id || undefined,
-      field: "announcement_span_minutes",
-      message: "When duration_basis is 'announcement_span', provide announcement_span_minutes or announcement_span_text."
-    });
+  if (durationBasis === "actual") {
+    if (!hasActual) {
+      issues.push({
+        index,
+        id: id || undefined,
+        field: "actual_duration_minutes",
+        message: "When duration_basis is 'actual', provide actual_duration_minutes or actual_duration_text."
+      });
+    }
+    if (hasAnnouncement) {
+      issues.push({
+        index,
+        id: id || undefined,
+        field: "duration_basis",
+        message: "When duration_basis is 'actual', announcement_span_* fields must be omitted or null (use 'both' instead)."
+      });
+    }
+  } else if (durationBasis === "announcement_span") {
+    if (!hasAnnouncement) {
+      issues.push({
+        index,
+        id: id || undefined,
+        field: "announcement_span_minutes",
+        message: "When duration_basis is 'announcement_span', provide announcement_span_minutes or announcement_span_text."
+      });
+    }
+    if (hasActual) {
+      issues.push({
+        index,
+        id: id || undefined,
+        field: "duration_basis",
+        message: "When duration_basis is 'announcement_span', actual_duration_* fields must be omitted or null (use 'both' instead)."
+      });
+    }
   } else if (durationBasis === "both" && (!hasActual || !hasAnnouncement)) {
     issues.push({
       index,
       id: id || undefined,
       field: "duration_basis",
       message: "When duration_basis is 'both', provide both actual duration and announcement span fields."
+    });
+  } else if (durationBasis === "unknown" && (hasActual || hasAnnouncement)) {
+    issues.push({
+      index,
+      id: id || undefined,
+      field: "duration_basis",
+      message: "When duration_basis is 'unknown', actual_duration_* and announcement_span_* fields must be omitted or null."
     });
   }
 
@@ -693,6 +780,25 @@ export async function validateIncidentInput(
           index,
           id || undefined
         );
+        const hasDsDuration = dsMinutes !== null || dsDurationText !== null;
+        if (dsBasis === "unknown" && hasDsDuration) {
+          issues.push({
+            index,
+            id: id || undefined,
+            field: `${prefix}.duration_basis`,
+            message: "When duration_basis is 'unknown', duration_minutes and duration_text must be omitted or null."
+          });
+        } else if (
+          (dsBasis === "actual" || dsBasis === "announcement_span") &&
+          !hasDsDuration
+        ) {
+          issues.push({
+            index,
+            id: id || undefined,
+            field: `${prefix}.duration_minutes`,
+            message: `When duration_basis is '${dsBasis}', provide duration_minutes or duration_text.`
+          });
+        }
         const dsScope = validateOptionalText(
           entry.affected_scope,
           `${prefix}.affected_scope`,
@@ -806,11 +912,19 @@ export async function validateIncidentInput(
     }
   }
 
+  let parsedVerified: ParsedTimestamp | null = null;
   let verifiedAtIso: string | null = null;
   if (raw.verified_at !== undefined && raw.verified_at !== null) {
     const verifiedRaw = asTrimmedString(raw.verified_at);
-    if (verifiedRaw) {
-      const parsedVerified = parseIsoTimestamp(verifiedRaw);
+    if (!verifiedRaw) {
+      issues.push({
+        index,
+        id: id || undefined,
+        field: "verified_at",
+        message: "Must be a non-empty ISO 8601 date/datetime string or null."
+      });
+    } else {
+      parsedVerified = parseIsoTimestamp(verifiedRaw);
       if (!parsedVerified) {
         issues.push({
           index,
@@ -821,6 +935,28 @@ export async function validateIncidentInput(
       } else {
         verifiedAtIso = parsedVerified.isoUtc;
       }
+    }
+  }
+
+  let verifiedAtPrecision: TimestampPrecision | null =
+    parsedVerified?.inferredPrecision ?? null;
+  if (raw.verified_at_precision !== undefined && raw.verified_at_precision !== null) {
+    if (!isOneOf(TIMESTAMP_PRECISIONS, raw.verified_at_precision)) {
+      issues.push({
+        index,
+        id: id || undefined,
+        field: "verified_at_precision",
+        message: `Must be one of: ${TIMESTAMP_PRECISIONS.join(", ")}, or null.`
+      });
+    } else if (!verifiedAtIso) {
+      issues.push({
+        index,
+        id: id || undefined,
+        field: "verified_at_precision",
+        message: "verified_at_precision cannot be set when verified_at is null."
+      });
+    } else {
+      verifiedAtPrecision = raw.verified_at_precision;
     }
   }
 
@@ -846,6 +982,7 @@ export async function validateIncidentInput(
     started_at_precision: startedAtPrecision,
     started_at_label: startedAtLabel,
     ended_at: endedAtIso,
+    ended_at_precision: endedAtPrecision,
     recovery_status: recoveryStatus,
     duration_basis: durationBasis,
     actual_duration_minutes: actualDurationMinutes,
@@ -862,7 +999,8 @@ export async function validateIncidentInput(
     downstream_impacts: downstreamImpacts,
     downstream_providers: downstreamProviders,
     sources,
-    verified_at: verifiedAtIso
+    verified_at: verifiedAtIso,
+    verified_at_precision: verifiedAtPrecision
   };
 
   const [contentHash] = await Promise.all([computeContentHash(baseRecord)]);

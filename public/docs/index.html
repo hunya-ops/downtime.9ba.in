@@ -127,7 +127,7 @@
                 <tr>
                   <td><span class="inline-code">duration_basis</span></td>
                   <td><span class="inline-code">actual | announcement_span | both | unknown</span></td>
-                  <td><span class="inline-code">actual</span> 匹配含实际时长（actual/both）；<span class="inline-code">announcement_span</span> 匹配含公告跨度（announcement_span/both）</td>
+                  <td><span class="inline-code">actual</span> 匹配含实际时长（actual/both）；<span class="inline-code">announcement_span</span> 匹配含公告跨度（announcement_span/both）。注：<span class="inline-code">/api/meta</span> 中 <span class="inline-code">filters.duration_bases</span> 为互斥分布</td>
                 </tr>
                 <tr>
                   <td><span class="inline-code">merged_only</span></td>
@@ -135,9 +135,14 @@
                   <td>仅返回含下游波及的合并上游事故</td>
                 </tr>
                 <tr>
-                  <td><span class="inline-code">limit</span> / <span class="inline-code">offset</span></td>
-                  <td>int (1–500，默认 100) / int (&gt;= 0)</td>
-                  <td>分页参数</td>
+                  <td><span class="inline-code">limit</span> / <span class="inline-code">cursor</span> / <span class="inline-code">offset</span></td>
+                  <td>int (1–500) / string / int (0–100000)</td>
+                  <td>推荐使用 <span class="inline-code">next_cursor</span> 续页（不影响 <span class="inline-code">total</span>，不可与非零 <span class="inline-code">offset</span> 混用）</td>
+                </tr>
+                <tr>
+                  <td><span class="inline-code">include_meta</span></td>
+                  <td><span class="inline-code">0 | 1 | true | false</span>（默认 1）</td>
+                  <td>传 <span class="inline-code">0</span> 跳过全局聚合，仅返回列表、<span class="inline-code">next_cursor</span> 与 <span class="inline-code">revision</span></td>
                 </tr>
               </tbody>
             </table>
@@ -145,16 +150,19 @@
 
           <div class="code-block-wrap">
             <div class="code-block-header">
-              <span>curl · 读取列表 / 详情 / 统计 / 健康检查</span>
+              <span>curl · 读取列表（支持游标与按需统计） / 详情 / 统计 / 健康检查</span>
               <button type="button" class="copy-btn" data-copy-target="cmd-read-curl">复制</button>
             </div>
-            <pre class="code-pre" id="cmd-read-curl"># 列表查询（带筛选）
+            <pre class="code-pre" id="cmd-read-curl"># 列表查询（带筛选与游标参数）
 curl -sS "__BASE_URL__/api/incidents?year=2025&amp;category=AI&amp;limit=50"
 
-# 按稳定 ID 读取单条
-curl -sS "__BASE_URL__/api/incidents/base-001"
+# 续页（保留原筛选条件 + 上一页 next_cursor；若 revision 变化请回第一页重取）
+curl -sS "__BASE_URL__/api/incidents?year=2025&amp;category=AI&amp;limit=50&amp;cursor=&lt;NEXT_CURSOR&gt;&amp;include_meta=0"
 
-# 仅读取统计摘要与筛选项
+# 按稳定 ID 读取单条
+curl -sS "__BASE_URL__/api/incidents/&lt;EVENT_ID&gt;"
+
+# 仅读取统计摘要与筛选项（duration_bases 为互斥分布）
 curl -sS "__BASE_URL__/api/meta"
 
 # 健康检查
@@ -181,132 +189,150 @@ curl -sS "__BASE_URL__/api/health"</pre>
             批次任一条校验失败则整批拒绝写入（<span class="inline-code">400</span>）。
           </p>
 
+          <div class="docs-callout docs-callout-warn">
+            <strong>隔离测试提醒：</strong>下方示例默认指向本机测试环境
+            <span class="inline-code">http://127.0.0.1:8787</span> 并每次生成唯一合成 ID，
+            请勿将正式事件 ID 或真实密钥粘进 shell 历史。
+          </div>
+
           <div class="code-block-wrap">
             <div class="code-block-header">
-              <span>curl · 批量写入（含实际时长 + 合并上游 + 未知时长示例）</span>
+              <span>curl · 批量写入（隔离测试 · 唯一 ID · stdin 传密钥）</span>
               <button type="button" class="copy-btn" data-copy-target="cmd-write-batch">复制</button>
             </div>
-            <pre class="code-pre" id="cmd-write-batch">export INGEST_API_KEY="&lt;YOUR_INGEST_API_KEY&gt;"
+            <pre class="code-pre" id="cmd-write-batch">BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
+case "$BASE_URL" in
+  https://*|http://localhost|http://localhost:*|http://127.0.0.1|http://127.0.0.1:*|http://\[::1\]|http://\[::1\]:*) ;;
+  *) echo "非本地环境禁止使用明文 HTTP BASE_URL: $BASE_URL" &gt;&amp;2; exit 1 ;;
+esac
+TEST_ID_A="demo-$(date -u +%Y%m%d%H%M%S)-$RANDOM-a"
+TEST_ID_B="demo-$(date -u +%Y%m%d%H%M%S)-$RANDOM-b"
+read -rs -p "INGEST_API_KEY: " INGEST_API_KEY &amp;&amp; echo
 
-curl -sS -X POST "__BASE_URL__/api/incidents" \
-  -H "Authorization: Bearer $INGEST_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "incidents": [
-      {
-        "id": "base-006",
-        "service": "Cloudflare；下游 ChatGPT 网页等",
-        "provider": "Cloudflare",
-        "category": "云与网络",
-        "started_at": "2025-11-18T11:20:00Z",
-        "started_at_precision": "minute",
-        "ended_at": "2025-11-18T17:06:00Z",
-        "recovery_status": "resolved",
-        "duration_basis": "both",
-        "actual_duration_minutes": 190,
-        "actual_duration_text": "核心流量大体恢复 3 小时 10 分",
-        "announcement_span_minutes": 346,
-        "announcement_span_text": "完全恢复结案 5 小时 46 分",
-        "duration_note": "区分核心流量恢复与完全结案时间。",
-        "affected_regions": ["全球"],
-        "affected_features": ["HTTP 代理", "Bot Management", "ChatGPT 网页端"],
-        "impact_summary": "配置生成异常引发边缘故障；同一起上游故障合并展示。",
-        "root_cause": "Bot Management 特征配置文件大小异常触发软件缺陷。",
-        "root_cause_status": "confirmed",
-        "upstream_note": "OpenAI 网页端受 Cloudflare 上游波及，合并为 1 起。",
-        "downstream_impacts": [
-          {
-            "service": "ChatGPT 网页端 / 开发者平台 / Sora 网页端",
-            "provider": "OpenAI",
-            "duration_basis": "actual",
-            "duration_minutes": 190,
-            "duration_text": "约 3 小时 10 分",
-            "affected_scope": "网页端受影响，移动端及 API 未受影响",
-            "source_label": "OpenAI 复盘",
-            "source_url": "https://status.openai.com/incidents/01KABE2437NJYKBFHT22SD3H92/write-up"
-          }
-        ],
-        "sources": [
-          {
-            "label": "Cloudflare 复盘",
-            "url": "https://blog.cloudflare.com/18-november-2025-outage/",
-            "type": "official_postmortem"
-          }
-        ],
-        "verified_at": "2026-12-19"
-      },
-      {
-        "id": "base-009",
-        "service": "AWS 阿联酋区域",
-        "provider": "AWS",
-        "category": "云与网络",
-        "started_at": "2026-03-01",
-        "started_at_precision": "day",
-        "started_at_label": "2026-03-01 起",
-        "ended_at": null,
-        "recovery_status": "ongoing",
-        "duration_basis": "unknown",
-        "actual_duration_minutes": null,
-        "actual_duration_text": null,
-        "announcement_span_minutes": null,
-        "announcement_span_text": null,
-        "affected_regions": ["中东 / 阿联酋"],
-        "affected_features": ["多云服务"],
-        "impact_summary": "基础设施受损，多项服务受影响，并非整个 AWS 停运。",
-        "root_cause": null,
-        "root_cause_status": "unknown",
-        "sources": [
-          {
-            "label": "AWS 状态页",
-            "url": "https://health.aws.amazon.com/health/status",
-            "type": "status_page"
-          }
-        ]
-      }
-    ]
-  }'</pre>
+PAYLOAD=$(TEST_ID_A="$TEST_ID_A" TEST_ID_B="$TEST_ID_B" node -e '
+console.log(JSON.stringify({
+  incidents: [
+    {
+      id: process.env.TEST_ID_A,
+      service: "示例上游服务（隔离测试）",
+      provider: "ExampleCloud",
+      category: "云与网络",
+      started_at: "2025-11-18T11:20:00Z",
+      started_at_precision: "minute",
+      ended_at: "2025-11-18T17:06:00Z",
+      recovery_status: "resolved",
+      duration_basis: "both",
+      actual_duration_minutes: 190,
+      actual_duration_text: "核心流量大体恢复 3 小时 10 分",
+      announcement_span_minutes: 346,
+      announcement_span_text: "完全恢复结案 5 小时 46 分",
+      duration_note: "区分核心流量恢复与完全结案时间。",
+      affected_regions: ["全球"],
+      affected_features: ["HTTP 代理"],
+      impact_summary: "隔离测试示例：合并展示受波及下游。",
+      root_cause: "示例配置缺陷。",
+      root_cause_status: "confirmed",
+      upstream_note: "下游受上游波及，合并为 1 起。",
+      downstream_impacts: [
+        {
+          service: "示例下游应用",
+          provider: "ExampleApp",
+          duration_basis: "actual",
+          duration_minutes: 190,
+          duration_text: "约 3 小时 10 分",
+          affected_scope: "网页端受影响",
+          source_label: "示例复盘",
+          source_url: "https://example.com/postmortem"
+        }
+      ],
+      sources: [
+        {
+          label: "示例状态页",
+          url: "https://example.com/status",
+          type: "official_postmortem"
+        }
+      ],
+      verified_at: "2026-12-19"
+    },
+    {
+      id: process.env.TEST_ID_B,
+      service: "示例区域服务（仅日期）",
+      provider: "ExampleCloud",
+      category: "云与网络",
+      started_at: "2026-03-01",
+      started_at_precision: "day",
+      started_at_label: "2026-03-01 起",
+      ended_at: null,
+      recovery_status: "ongoing",
+      duration_basis: "unknown",
+      affected_regions: ["示例区域"],
+      impact_summary: "时长未知示例。",
+      root_cause: null,
+      root_cause_status: "unknown",
+      sources: [
+        {
+          label: "示例公告",
+          url: "https://example.com/notice",
+          type: "status_page"
+        }
+      ]
+    }
+  ]
+}));
+')
+
+printf 'header = "Authorization: Bearer %s"\n' "$INGEST_API_KEY" | \
+  curl -sS -K - -X POST "$BASE_URL/api/incidents" \
+    -H "Content-Type: application/json" \
+    --data-binary "$PAYLOAD"
+unset INGEST_API_KEY</pre>
           </div>
 
           <div class="endpoint-badge">
             <span class="http-method method-put">PUT</span>
             <span>/api/incidents/:id</span>
           </div>
-          <p>按稳定 ID 单条新增（返回 <span class="inline-code">201</span>）或更新/无变化（返回 <span class="inline-code">200</span>）。若请求体同时带 <span class="inline-code">id</span>，必须与 URL 路径一致。</p>
+          <p>按稳定 ID 单条<strong>全量覆盖</strong>新增（返回 <span class="inline-code">201</span>）或更新/无变化（返回 <span class="inline-code">200</span>）；省略可选字段会清空为 <span class="inline-code">null</span> / <span class="inline-code">[]</span>。若请求体带 <span class="inline-code">id</span>，必须为字符串且与 URL 路径一致。</p>
 
           <div class="code-block-wrap">
             <div class="code-block-header">
-              <span>curl · 单条更新（PUT）与删除（DELETE）</span>
+              <span>curl · 单条全量覆盖（PUT）与删除（仅限隔离测试 ID）</span>
               <button type="button" class="copy-btn" data-copy-target="cmd-put-delete">复制</button>
             </div>
-            <pre class="code-pre" id="cmd-put-delete"># 单条更新
-curl -sS -X PUT "__BASE_URL__/api/incidents/base-009" \
-  -H "Authorization: Bearer $INGEST_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "id": "base-009",
-    "service": "AWS 阿联酋区域",
-    "provider": "AWS",
-    "category": "云与网络",
-    "started_at": "2026-03-01",
-    "started_at_precision": "day",
-    "started_at_label": "2026-03-01 起",
-    "recovery_status": "partial",
-    "duration_basis": "unknown",
-    "affected_regions": ["中东 / 阿联酋"],
-    "impact_summary": "部分可用区已恢复，尚无全部恢复时间。",
-    "root_cause_status": "unknown",
-    "sources": [
-      {
-        "label": "AWS 状态页",
-        "url": "https://health.aws.amazon.com/health/status",
-        "type": "status_page"
-      }
-    ]
-  }'
+            <pre class="code-pre" id="cmd-put-delete"># 单条全量覆盖示例（请确保 TEST_ID 为隔离环境新建记录）
+BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
+case "$BASE_URL" in
+  https://*|http://localhost|http://localhost:*|http://127.0.0.1|http://127.0.0.1:*|http://\[::1\]|http://\[::1\]:*) ;;
+  *) echo "非本地环境禁止使用明文 HTTP BASE_URL: $BASE_URL" &gt;&amp;2; exit 1 ;;
+esac
+TEST_ID="demo-$(date -u +%Y%m%d%H%M%S)-$RANDOM"
+read -rs -p "INGEST_API_KEY: " INGEST_API_KEY &amp;&amp; echo
 
-# 按 ID 删除（仅用于清理错误写入或测试记录）
-curl -sS -X DELETE "__BASE_URL__/api/incidents/test-smoke-001" \
-  -H "Authorization: Bearer $INGEST_API_KEY"</pre>
+PUT_BODY=$(TEST_ID="$TEST_ID" node -e '
+console.log(JSON.stringify({
+  id: process.env.TEST_ID,
+  service: "示例区域服务（隔离测试）",
+  provider: "ExampleCloud",
+  category: "云与网络",
+  started_at: "2026-03-01",
+  started_at_precision: "day",
+  started_at_label: "2026-03-01 起",
+  recovery_status: "partial",
+  duration_basis: "unknown",
+  affected_regions: ["示例区域"],
+  impact_summary: "部分恢复示例。",
+  root_cause_status: "unknown",
+  sources: [{ label: "示例公告", url: "https://example.com/notice", type: "status_page" }]
+}));
+')
+
+printf 'header = "Authorization: Bearer %s"\n' "$INGEST_API_KEY" | \
+  curl -sS -K - -X PUT "$BASE_URL/api/incidents/$TEST_ID" \
+    -H "Content-Type: application/json" \
+    --data-binary "$PUT_BODY"
+unset INGEST_API_KEY
+
+# 如需清理，仅在确认是本次新建测试 ID 后再手动执行 DELETE</pre>
           </div>
         </section>
 
@@ -358,9 +384,9 @@ curl -sS -X DELETE "__BASE_URL__/api/incidents/test-smoke-001" \
                   <td>前端辅助时间标签（最长 80 字符，如 <span class="inline-code">2025-10-29 至 30</span>、<span class="inline-code">2026-03-01 起</span>）</td>
                 </tr>
                 <tr>
-                  <td><span class="inline-code">ended_at</span></td>
+                  <td><span class="inline-code">ended_at</span> / <span class="inline-code">ended_at_precision</span></td>
                   <td>否</td>
-                  <td>ISO 8601 日期或时间（不得早于 <span class="inline-code">started_at</span>），未知传 <span class="inline-code">null</span></td>
+                  <td>支持缺省或显式 <span class="inline-code">null</span>；非空须为 ISO 8601 字符串，按纳秒精度不得早于 <span class="inline-code">started_at</span>（存库规范化至整秒，亚秒差异不触发更新）；精度为 <span class="inline-code">day | minute | null</span></td>
                 </tr>
                 <tr>
                   <td><span class="inline-code">recovery_status</span></td>
@@ -371,10 +397,11 @@ curl -sS -X DELETE "__BASE_URL__/api/incidents/test-smoke-001" \
                   <td><span class="inline-code">duration_basis</span></td>
                   <td>是</td>
                   <td>
-                    <span class="inline-code">actual</span>（需填实际时长字段）、
-                    <span class="inline-code">announcement_span</span>（需填公告跨度字段）、
+                    严格互斥：
+                    <span class="inline-code">actual</span>（必填实际时长，禁填公告跨度）、
+                    <span class="inline-code">announcement_span</span>（必填公告跨度，禁填实际时长）、
                     <span class="inline-code">both</span>（两者均必填）、
-                    <span class="inline-code">unknown</span>（两者可为空）
+                    <span class="inline-code">unknown</span>（两者均须省略或 <span class="inline-code">null</span>）
                   </td>
                 </tr>
                 <tr>
@@ -413,9 +440,9 @@ curl -sS -X DELETE "__BASE_URL__/api/incidents/test-smoke-001" \
                   <td>1–10 项；每项含 <span class="inline-code">label</span>、<span class="inline-code">url</span>（仅允许 <span class="inline-code">http://</span> 或 <span class="inline-code">https://</span>）、可选 <span class="inline-code">type</span>（<span class="inline-code">official_postmortem | status_page | media | third_party</span>）</td>
                 </tr>
                 <tr>
-                  <td><span class="inline-code">verified_at</span></td>
+                  <td><span class="inline-code">verified_at</span> / <span class="inline-code">verified_at_precision</span></td>
                   <td>否</td>
-                  <td>核实日期（ISO 8601 日期或时间）</td>
+                  <td>支持缺省或显式 <span class="inline-code">null</span>；非空须为合法日期/时间字符串；精度为 <span class="inline-code">day | minute | null</span></td>
                 </tr>
               </tbody>
             </table>
@@ -454,22 +481,32 @@ curl -sS -X DELETE "__BASE_URL__/api/incidents/test-smoke-001" \
         </section>
 
         <section class="docs-section" id="verify">
-          <h2>6. 写完再读回验证（Node.js fetch 示例）</h2>
-          <p>推荐每次同步后执行「写入 → 重复写入验证幂等（unchanged）→ 读回校验」三步流程。</p>
+          <h2>6. 写完再读回验证（Node.js fetch 示例 · 隔离环境）</h2>
+          <p>默认指向 <span class="inline-code">http://127.0.0.1:8787</span>，每次生成唯一 ID 并逐步断言响应；默认不自动删除共享环境数据，仅在独立环境设置 <span class="inline-code">VERIFY_CLEANUP=1</span> 时清理。</p>
           <div class="code-block-wrap">
             <div class="code-block-header">
               <span>verify-sync.mjs（Node 18+）</span>
               <button type="button" class="copy-btn" data-copy-target="cmd-verify-node">复制</button>
             </div>
-            <pre class="code-pre" id="cmd-verify-node">const BASE = "__BASE_URL__";
-const API_KEY = process.env.INGEST_API_KEY; // 仅从环境变量读取，勿硬编码
+            <pre class="code-pre" id="cmd-verify-node">import crypto from "node:crypto";
+
+const BASE = process.env.BASE_URL || "http://127.0.0.1:8787";
+const parsedBase = new URL(BASE);
+const isLocal = ["localhost", "127.0.0.1", "[::1]", "::1"].includes(parsedBase.hostname);
+if (parsedBase.protocol !== "https:" &amp;&amp; !(parsedBase.protocol === "http:" &amp;&amp; isLocal)) {
+  throw new Error("非本地环境必须使用 HTTPS BASE_URL");
+}
+
+const API_KEY = process.env.INGEST_API_KEY;
 if (!API_KEY) throw new Error("请先设置环境变量 INGEST_API_KEY");
 
+const testId = `verify-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
+const expectedService = "示例服务（验证用）";
 const payload = {
   incidents: [
     {
-      id: "verify-demo-001",
-      service: "示例服务（验证用）",
+      id: testId,
+      service: expectedService,
       provider: "ExampleCloud",
       category: "云与网络",
       started_at: "2026-12-19T12:00:00Z",
@@ -490,21 +527,34 @@ const headers = {
   "Content-Type": "application/json"
 };
 
+function assert(cond, msg) {
+  if (!cond) throw new Error(msg);
+}
+
 // 1) 首次写入
 const r1 = await fetch(`${BASE}/api/incidents`, { method: "POST", headers, body: JSON.stringify(payload) });
-console.log("1. write:", r1.status, await r1.json());
+const j1 = await r1.json();
+assert(r1.ok &amp;&amp; j1.ok &amp;&amp; j1.summary?.inserted === 1, `write failed: ${r1.status}`);
 
-// 2) 重复提交同一 payload，确认 inserted=0, updated=0, unchanged=1
+// 2) 重复提交同一 payload，确认 unchanged=1 且 revision 未变
 const r2 = await fetch(`${BASE}/api/incidents`, { method: "POST", headers, body: JSON.stringify(payload) });
-console.log("2. idempotent:", r2.status, await r2.json());
+const j2 = await r2.json();
+assert(r2.ok &amp;&amp; j2.ok &amp;&amp; j2.summary?.unchanged === 1 &amp;&amp; j2.revision === j1.revision, `idempotent failed: ${r2.status}`);
 
 // 3) 读回验证（无需鉴权）
-const r3 = await fetch(`${BASE}/api/incidents/verify-demo-001`);
-console.log("3. read-back:", r3.status, await r3.json());
+const r3 = await fetch(`${BASE}/api/incidents/${encodeURIComponent(testId)}`);
+const j3 = await r3.json();
+assert(r3.ok &amp;&amp; j3.ok &amp;&amp; j3.incident?.id === testId &amp;&amp; j3.incident?.service === expectedService, `read-back failed: ${r3.status}`);
 
-// 4) 清理测试数据
-const r4 = await fetch(`${BASE}/api/incidents/verify-demo-001`, { method: "DELETE", headers });
-console.log("4. cleanup:", r4.status, await r4.json());</pre>
+console.log("Verified OK:", { id: testId, revision: j1.revision });
+
+// 4) 仅在明确设置 VERIFY_CLEANUP=1 且确认是本次新建且未变更时清理
+if (process.env.VERIFY_CLEANUP === "1" &amp;&amp; j3.incident?.updated_at === j1.results?.[0]?.updated_at) {
+  const r4 = await fetch(`${BASE}/api/incidents/${encodeURIComponent(testId)}`, { method: "DELETE", headers });
+  const j4 = await r4.json();
+  assert(r4.ok &amp;&amp; j4.ok &amp;&amp; j4.deleted === true, `cleanup failed: ${r4.status}`);
+  console.log("Cleaned up:", testId);
+}</pre>
           </div>
         </section>
       </div>

@@ -33,17 +33,49 @@ describe("parseIsoTimestamp", () => {
     expect(res).toEqual({
       isoUtc: "2025-06-10T00:00:00Z",
       year: 2025,
-      inferredPrecision: "day"
+      inferredPrecision: "day",
+      epochSeconds: Date.UTC(2025, 5, 10, 0, 0, 0) / 1000,
+      nanos: 0
     });
   });
 
-  it("converts offset timestamps to UTC", () => {
+  it("converts offset timestamps to UTC and validates year after UTC conversion", () => {
     const res = parseIsoTimestamp("2025-11-18T19:20:00+08:00");
     expect(res).toEqual({
       isoUtc: "2025-11-18T11:20:00Z",
       year: 2025,
-      inferredPrecision: "minute"
+      inferredPrecision: "minute",
+      epochSeconds: Date.UTC(2025, 10, 18, 11, 20, 0) / 1000,
+      nanos: 0
     });
+
+    // Cross-year: 2023-12-31T20:00:00-05:00 -> 2024-01-01T01:00:00Z (allowed)
+    const crossIn = parseIsoTimestamp("2023-12-31T20:00:00-05:00");
+    expect(crossIn?.isoUtc).toBe("2024-01-01T01:00:00Z");
+    expect(crossIn?.year).toBe(2024);
+
+    // Cross-year: 2024-01-01T02:00:00+08:00 -> 2023-12-31T18:00:00Z (rejected)
+    expect(parseIsoTimestamp("2024-01-01T02:00:00+08:00")).toBeNull();
+
+    // Upper cross-year boundary: 2101-01-01T02:00:00+08:00 -> 2100-12-31T18:00:00Z (allowed)
+    const crossUpperIn = parseIsoTimestamp("2101-01-01T02:00:00+08:00");
+    expect(crossUpperIn?.isoUtc).toBe("2100-12-31T18:00:00Z");
+    expect(crossUpperIn?.year).toBe(2100);
+
+    // Upper cross-year boundary: 2100-12-31T20:00:00-05:00 -> 2101-01-01T01:00:00Z (rejected)
+    expect(parseIsoTimestamp("2100-12-31T20:00:00-05:00")).toBeNull();
+
+    // Date-only checks calendar year directly
+    expect(parseIsoTimestamp("2023-12-31")).toBeNull();
+    expect(parseIsoTimestamp("2101-01-01")).toBeNull();
+  });
+
+  it("preserves nanosecond precision for ordering checks", () => {
+    const t9 = parseIsoTimestamp("2025-06-10T10:00:00.000000009Z");
+    const t1 = parseIsoTimestamp("2025-06-10T10:00:00.000000001Z");
+    expect(t9?.isoUtc).toBe("2025-06-10T10:00:00Z");
+    expect(t9?.nanos).toBe(9);
+    expect(t1?.nanos).toBe(1);
   });
 
   it("rejects impossible calendar dates", () => {
@@ -120,7 +152,65 @@ describe("validateIncidentInput", () => {
     expect(badDownstream.ok).toBe(false);
   });
 
-  it("rejects ended_at earlier than started_at", async () => {
+  it("rejects contradictory duration_basis combinations for top-level and downstream", async () => {
+    const unknownWithActual = await validateIncidentInput(
+      validBaseIncident({
+        duration_basis: "unknown",
+        actual_duration_minutes: 30,
+        actual_duration_text: null
+      }),
+      0
+    );
+    expect(unknownWithActual.ok).toBe(false);
+
+    const actualWithSpan = await validateIncidentInput(
+      validBaseIncident({
+        duration_basis: "actual",
+        announcement_span_minutes: 60
+      }),
+      0
+    );
+    expect(actualWithSpan.ok).toBe(false);
+
+    const spanWithActual = await validateIncidentInput(
+      validBaseIncident({
+        duration_basis: "announcement_span",
+        actual_duration_minutes: 10,
+        announcement_span_minutes: 60
+      }),
+      0
+    );
+    expect(spanWithActual.ok).toBe(false);
+
+    const downstreamUnknownWithMinutes = await validateIncidentInput(
+      validBaseIncident({
+        downstream_impacts: [
+          {
+            service: "Downstream App",
+            duration_basis: "unknown",
+            duration_minutes: 15
+          }
+        ]
+      }),
+      0
+    );
+    expect(downstreamUnknownWithMinutes.ok).toBe(false);
+
+    const downstreamActualWithoutDuration = await validateIncidentInput(
+      validBaseIncident({
+        downstream_impacts: [
+          {
+            service: "Downstream App",
+            duration_basis: "actual"
+          }
+        ]
+      }),
+      0
+    );
+    expect(downstreamActualWithoutDuration.ok).toBe(false);
+  });
+
+  it("rejects ended_at earlier than started_at including sub-second/nanosecond ordering", async () => {
     const res = await validateIncidentInput(
       validBaseIncident({
         started_at: "2025-06-10T10:00:00Z",
@@ -129,6 +219,103 @@ describe("validateIncidentInput", () => {
       0
     );
     expect(res.ok).toBe(false);
+
+    const msReversed = await validateIncidentInput(
+      validBaseIncident({
+        started_at: "2025-06-10T10:00:00.900Z",
+        ended_at: "2025-06-10T10:00:00.100Z"
+      }),
+      0
+    );
+    expect(msReversed.ok).toBe(false);
+
+    const nsReversed = await validateIncidentInput(
+      validBaseIncident({
+        started_at: "2025-06-10T10:00:00.000000009Z",
+        ended_at: "2025-06-10T10:00:00.000000001Z"
+      }),
+      0
+    );
+    expect(nsReversed.ok).toBe(false);
+
+    const nsEqualHashA = await validateIncidentInput(
+      validBaseIncident({
+        started_at: "2025-06-10T10:00:00.100Z",
+        ended_at: "2025-06-10T10:00:00.200Z"
+      }),
+      0
+    );
+    const nsEqualHashB = await validateIncidentInput(
+      validBaseIncident({
+        started_at: "2025-06-10T10:00:00Z",
+        ended_at: "2025-06-10T10:00:00Z"
+      }),
+      0
+    );
+    expect(nsEqualHashA.ok).toBe(true);
+    expect(nsEqualHashB.ok).toBe(true);
+    if (nsEqualHashA.ok && nsEqualHashB.ok) {
+      expect(nsEqualHashA.value.content_hash).toBe(nsEqualHashB.value.content_hash);
+    }
+  });
+
+  it("rejects non-string or empty ended_at/verified_at while allowing omitted or null", async () => {
+    for (const badVal of [123, true, false, "", "   ", {}]) {
+      const badEnd = await validateIncidentInput(
+        validBaseIncident({ ended_at: badVal }),
+        0
+      );
+      expect(badEnd.ok).toBe(false);
+
+      const badVerified = await validateIncidentInput(
+        validBaseIncident({ verified_at: badVal }),
+        0
+      );
+      expect(badVerified.ok).toBe(false);
+    }
+
+    const withNulls = await validateIncidentInput(
+      validBaseIncident({ ended_at: null, verified_at: null }),
+      0
+    );
+    expect(withNulls.ok).toBe(true);
+    if (withNulls.ok) {
+      expect(withNulls.value.ended_at).toBeNull();
+      expect(withNulls.value.ended_at_precision).toBeNull();
+      expect(withNulls.value.verified_at).toBeNull();
+      expect(withNulls.value.verified_at_precision).toBeNull();
+    }
+  });
+
+  it("includes ended_at_precision and verified_at_precision in content_hash", async () => {
+    const dayEnd = await validateIncidentInput(
+      validBaseIncident({
+        started_at: "2025-06-10",
+        ended_at: "2025-06-11",
+        verified_at: "2025-06-12"
+      }),
+      0
+    );
+    const midnightEnd = await validateIncidentInput(
+      validBaseIncident({
+        started_at: "2025-06-10",
+        ended_at: "2025-06-11T00:00:00Z",
+        verified_at: "2025-06-12"
+      }),
+      0
+    );
+    expect(dayEnd.ok && midnightEnd.ok).toBe(true);
+    if (dayEnd.ok && midnightEnd.ok) {
+      expect(dayEnd.value.ended_at_precision).toBe("day");
+      expect(midnightEnd.value.ended_at_precision).toBe("minute");
+      expect(dayEnd.value.content_hash).not.toBe(midnightEnd.value.content_hash);
+    }
+
+    const orphanPrecision = await validateIncidentInput(
+      validBaseIncident({ ended_at: null, ended_at_precision: "day" }),
+      0
+    );
+    expect(orphanPrecision.ok).toBe(false);
   });
 
   it("rejects invalid ID format", async () => {
