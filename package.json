@@ -1,0 +1,21 @@
+{
+  "name": "downtime-9ba-in",
+  "private": true,
+  "type": "module",
+  "version": "1.0.0",
+  "description": "Public Global Service Outage Timeline powered by Cloudflare Workers and D1",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "db:migrate:local": "wrangler d1 migrations apply downtime-9ba-in --local",
+    "db:migrate:remote": "wrangler d1 migrations apply downtime-9ba-in --remote"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260401.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.2",
+    "wrangler": "^4.14.0"
+  }
+}

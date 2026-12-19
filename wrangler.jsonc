@@ -1,0 +1,20 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "downtime-9ba-in",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "downtime-9ba-in",
+      "database_id": "7e597e6d-e1e5-4a44-839b-9637be487b0c",
+      "migrations_dir": "migrations"
+    }
+  ]
+}

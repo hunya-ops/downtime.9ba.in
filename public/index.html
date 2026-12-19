@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>全球服务中断时间线 · downtime.9ba.in</title>
+    <meta
+      name="description"
+      content="公开、免登录的全球知名在线服务中断时间线。按时间倒序记录 2025 年以来已核实事故，严格区分实际影响时长与公告跨度，同一起上游事故合并展示不重复计数。"
+    />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="container topbar-inner">
+        <a class="brand" href="/">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <span class="brand-text">全球服务中断时间线</span>
+          <span class="brand-domain">downtime.9ba.in</span>
+        </a>
+        <nav class="nav-actions" aria-label="主导航">
+          <a class="nav-link active" href="/">时间线</a>
+          <a class="nav-link" href="/docs/">接口文档</a>
+          <button
+            type="button"
+            class="icon-btn"
+            id="tzToggle"
+            title="切换 UTC 与本地时间显示"
+          >
+            UTC
+          </button>
+          <button
+            type="button"
+            class="icon-btn"
+            id="themeToggle"
+            title="切换浅色 / 深色主题"
+            aria-label="切换主题"
+          >
+            深色
+          </button>
+        </nav>
+      </div>
+    </header>
+
+    <main class="container">
+      <section class="hero">
+        <div class="hero-eyebrow">Global Service Outage Timeline · Since 2025</div>
+        <h1>全球服务中断时间线</h1>
+        <p class="hero-desc">
+          公开免登录记录 2025 年以来已核实的知名在线服务故障。严格区分
+          <strong>实际影响时长</strong> 与 <strong>公告跨度</strong>，未披露则标注未知；
+          同一起经确认的上游故障合并展示，不重复计数。
+        </p>
+
+        <div class="kpi-grid" aria-label="统计摘要">
+          <div class="kpi-card">
+            <div class="kpi-label">已核实独立事故</div>
+            <div class="kpi-value" id="kpiTotal">—</div>
+            <div class="kpi-sub" id="kpiTotalSub">按上游事件去重计数</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">持续中 / 部分恢复</div>
+            <div class="kpi-value" id="kpiActive">—</div>
+            <div class="kpi-sub" id="kpiActiveSub">含尚未完全恢复的事件</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">合并上游事故</div>
+            <div class="kpi-value" id="kpiMerged">—</div>
+            <div class="kpi-sub">含已确认受波及的下游服务</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">最近数据更新</div>
+            <div class="kpi-value kpi-value-sm" id="kpiUpdated">—</div>
+            <div class="kpi-sub" id="kpiRevision">数据版本 rev #—</div>
+          </div>
+        </div>
+
+        <div class="methodology" aria-label="统计口径说明">
+          <span class="methodology-title">口径说明</span>
+          <span class="legend-item">
+            <span class="badge badge-basis-actual">实际影响</span>
+            官方披露或有明确证据支持的受影响持续时间
+          </span>
+          <span class="legend-item">
+            <span class="badge badge-basis-span">公告跨度</span>
+            状态页首报至结案时间窗口，不等于持续宕机
+          </span>
+          <span class="legend-item">
+            <span class="badge badge-basis-unknown">未知</span>
+            起止时间或影响时长尚未披露或未核实
+          </span>
+          <span class="legend-item">
+            <span class="badge badge-merge">合并上游</span>
+            下游故障归入同一上游事故，总计只算 1 起
+          </span>
+        </div>
+      </section>
+
+      <section class="filter-panel" aria-label="搜索与筛选">
+        <div class="search-row">
+          <div class="search-wrap">
+            <span class="search-icon" aria-hidden="true">⌕</span>
+            <input
+              type="search"
+              id="searchInput"
+              class="search-input"
+              placeholder="搜索服务、厂商、地区、根因、下游波及或事件 ID（按 / 快速聚焦）"
+              autocomplete="off"
+              aria-label="关键词搜索"
+            />
+            <button
+              type="button"
+              id="searchClear"
+              class="search-clear"
+              aria-label="清除搜索"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+
+        <div class="filter-select-row">
+          <select id="providerSelect" class="filter-select" aria-label="按服务商筛选">
+            <option value="">所有服务商（含下游）</option>
+          </select>
+          <select id="statusSelect" class="filter-select" aria-label="按恢复状态筛选">
+            <option value="">所有恢复状态</option>
+            <option value="ongoing">持续中</option>
+            <option value="partial">部分恢复</option>
+            <option value="resolved">已恢复</option>
+            <option value="unknown">状态未知</option>
+          </select>
+          <select id="basisSelect" class="filter-select" aria-label="按时长口径筛选">
+            <option value="">所有时长口径</option>
+            <option value="actual">含实际影响时长</option>
+            <option value="announcement_span">含公告跨度</option>
+            <option value="both">同时含两种时长</option>
+            <option value="unknown">时长未知</option>
+          </select>
+          <label class="checkbox-pill">
+            <input type="checkbox" id="mergedOnlyCheck" />
+            <span>仅看上游合并</span>
+          </label>
+          <button type="button" class="reset-btn" id="resetFilters">重置筛选</button>
+        </div>
+
+        <div class="pill-group" id="yearPills" aria-label="按年份筛选"></div>
+        <div class="pill-group" id="categoryPills" aria-label="按类别筛选"></div>
+
+        <div class="filter-status-bar">
+          <span id="resultSummary">正在加载数据…</span>
+          <span>
+            排序：按开始时间倒序 · 只读数据：
+            <a href="/api/incidents" target="_blank" rel="noopener noreferrer">/api/incidents</a>
+          </span>
+        </div>
+      </section>
+
+      <section id="timelineRoot" aria-live="polite"></section>
+
+      <div class="load-more-wrap" id="loadMoreWrap" hidden>
+        <button type="button" class="btn-secondary" id="loadMoreBtn">加载更多记录</button>
+      </div>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <span>全球服务中断时间线 · downtime.9ba.in · Cloudflare Workers + D1</span>
+        <span>
+          <a href="/docs/">HTTPS 写入 / 只读接口文档</a> ·
+          <a href="/api/health" target="_blank" rel="noopener noreferrer">健康检查</a>
+        </span>
+      </div>
+    </footer>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <script src="/app.js" defer></script>
+  </body>
+</html>
