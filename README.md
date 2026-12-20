@@ -59,16 +59,25 @@ INGEST_API_KEY=your-local-dev-secret-at-least-16-chars
 
 ## Cloudflare 部署与密钥管理
 
-通过 CredPort（或已登录的 `wrangler`）执行：
+### 自动部署（推荐，当前线上方式）
+
+本项目已在 Cloudflare 中关联 GitHub 仓库，仓库代码更新后会自动触发构建并部署 Worker：
+
+- **常规发布**：完成本地修改并通过 `npm run typecheck`、`npm test`、`npm run test:miniflare` 验证后，直接提交并推送到 GitHub 即可自动上线，无需手动执行 `wrangler deploy`。
+- **D1 数据库迁移注意**：默认 Git 自动部署通常仅执行 Worker 部署，不会自动应用 `migrations/` 下新增的远程 SQL 迁移（除非已在 Cloudflare 部署命令中显式包含迁移命令）。涉及表结构变更时，请先执行远程 D1 迁移，或确认自动部署命令已涵盖迁移步骤。
+
+### 远程 D1 迁移、密钥管理与手动部署
+
+需要执行远程 D1 迁移、设置/轮换密钥，或临时手动部署时，可通过 CredPort（或已登录的 `wrangler`）执行：
 
 ```bash
-# 1) 应用远程 D1 迁移
+# 1) 应用远程 D1 迁移（新增 migrations/*.sql 时执行）
 ~/.local/bin/credport cf run downtime.9ba.in -- npx wrangler d1 migrations apply downtime-9ba-in --remote
 
 # 2) 设置/轮换写入密钥（交互输入，不进仓库与日志）
 ~/.local/bin/credport cf run downtime.9ba.in -- npx wrangler secret put INGEST_API_KEY
 
-# 3) 部署 Worker
+# 3) 手动部署 Worker（一般仅在排查或应急时使用；常规更新直接推送 GitHub 即可）
 ~/.local/bin/credport cf run downtime.9ba.in -- npx wrangler deploy
 ```
 
